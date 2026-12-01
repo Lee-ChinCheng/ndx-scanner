@@ -27,6 +27,12 @@ log = logging.getLogger(__name__)
 
 FRED_API_KEY = os.environ.get("FRED_API_KEY", "").strip()
 
+# fred.stlouisfed.org stalls requests that carry the browser-like User-Agent in scanner/http.py
+# (the connection is accepted, then never answered, so every call burns the full read timeout and
+# the circuit breaker below then skips the remaining FRED series). A plain client string is served
+# instantly, so every FRED call sends its own UA. Verified 2026-11-27.
+_FRED_HEADERS = {"User-Agent": "ndx-scanner/1.0", "Accept": "*/*"}
+
 
 @dataclass
 class Fetched:
@@ -93,6 +99,11 @@ def cboe_history(key: str, symbol: str, name: str, group: str, timeout: int = 30
 # ---------------------------------------------------------------- Yahoo chart API
 _YAHOO_DOWN = {"until": 0.0}
 
+# query1.finance.yahoo.com answers 429 to the browser-like User-Agent in scanner/http.py (and to
+# curl's), which tripped the circuit breaker below and silently demoted Brent/Gold/DXY to their
+# BNO/GLD/UUP ETF proxies on every run. A plain client string is served normally. Verified 2026-11-27.
+_YAHOO_HEADERS = {"User-Agent": "ndx-scanner/1.0", "Accept": "*/*"}
+
 
 def yahoo_history(key: str, symbol: str, name: str, group: str, rng: str = "2y",
                   timeout: int = 30, source_name: str = "Yahoo Finance") -> Fetched:
@@ -104,7 +115,7 @@ def yahoo_history(key: str, symbol: str, name: str, group: str, rng: str = "2y",
         rec.fetched_at = datetime.now(timezone.utc)
         return rec
     try:
-        content, headers, fetched_at = http.get(url, timeout=timeout)
+        content, headers, fetched_at = http.get(url, timeout=timeout, headers=_YAHOO_HEADERS)
         rec.series = _parse_yahoo(content, key)
         rec.fetched_at = fetched_at
         rec.last_modified = http.parse_last_modified(headers)
@@ -248,7 +259,8 @@ def fred_series(key: str, series_id: str, name: str, group: str, unit: str = "%"
         api_url = (f"https://api.stlouisfed.org/fred/series/observations?series_id={series_id}"
                    f"&observation_start={(date.today() - timedelta(days=800)).isoformat()}&file_type=json&api_key=***")
         try:
-            content, headers, fetched_at = http.get(api_url.replace("api_key=***", f"api_key={FRED_API_KEY}"), timeout=timeout)
+            content, headers, fetched_at = http.get(api_url.replace("api_key=***", f"api_key={FRED_API_KEY}"),
+                                                     timeout=timeout, headers=_FRED_HEADERS)
             obs = json.loads(content)["observations"]
             idx = [pd.Timestamp(o["date"]) for o in obs if o["value"] not in (".", "")]
             vals = [float(o["value"]) for o in obs if o["value"] not in (".", "")]
@@ -267,7 +279,7 @@ def fred_series(key: str, series_id: str, name: str, group: str, unit: str = "%"
         rec.fetched_at = datetime.now(timezone.utc)
         return rec
     try:
-        content, headers, fetched_at = http.get(csv_url, timeout=timeout)
+        content, headers, fetched_at = http.get(csv_url, timeout=timeout, headers=_FRED_HEADERS)
         df = pd.read_csv(io.BytesIO(content))
         s = pd.Series(pd.to_numeric(df.iloc[:, 1], errors="coerce").values,
                       index=pd.to_datetime(df.iloc[:, 0]), name=key).dropna()
@@ -544,17 +556,52 @@ def aaii_sentiment_html(timeout: int = 30) -> Fetched:
     return rec
 
 
+def _aaii_cache_save(rec: Fetched) -> None:
+    """Merge a successful AAII fetch into data/cache/aaii_history.csv (bear/bull/neutral by survey date)."""
+    try:
+        cache = CACHE_DIR / "aaii_history.csv"
+        new = pd.DataFrame({"bear": rec.series, "bull": rec.extra["bull"], "neutral": rec.extra["neutral"]}).dropna(how="all")
+        if cache.exists():
+            old = pd.read_csv(cache, index_col=0, parse_dates=True)
+            new = pd.concat([old[~old.index.isin(new.index)], new])
+        new.sort_index().rename_axis("date").to_csv(cache)
+    except Exception as e:  # noqa: BLE001
+        log.warning("AAII cache write failed: %s", e)
+
+
+def _aaii_cache_load(rec: Fetched) -> bool:
+    cache = CACHE_DIR / "aaii_history.csv"
+    if not cache.exists():
+        return False
+    df = pd.read_csv(cache, index_col=0, parse_dates=True).sort_index().dropna(subset=["bear"])
+    if df.empty:
+        return False
+    rec.series = df["bear"].rename("aaii_bear")
+    rec.extra["bull"], rec.extra["neutral"] = df["bull"], df["neutral"]
+    return True
+
+
 def aaii_sentiment_any() -> Fetched:
-    """Official xls first (long history), public HTML table second."""
+    """Official xls first (long history), public HTML table second, local cache last.
+
+    aaii.com answers bursts of requests with an anti-bot page (seen 2026-11-25/26 when four backfill runs
+    were chained), so every successful fetch is cached and a total failure degrades to the cached survey
+    history (status 'stale') instead of a blank AAII row. Surveys are weekly, so the cache is rarely behind."""
     a = aaii_sentiment()
     if a.ok:
+        _aaii_cache_save(a)
         return a
     b = aaii_sentiment_html()
     if b.ok:
         b.status = "fallback"
         b.note = f"官方 sentiment.xls 失敗（{a.note[:60]}），改用 AAII 網頁結果表格（約一年歷史）"
+        _aaii_cache_save(b)
         return b
     a.note = f"xls: {a.note[:70]} | html: {b.note[:70]}"
+    if _aaii_cache_load(a):
+        a.status = "stale"
+        a.note = f"AAII 網站本次拒絕連線（防爬），改用本機快取（最新調查 {a.last_date}）｜{a.note[:120]}"
+        log.warning("AAII live fetch failed, using cache through %s", a.last_date)
     return a
 
 

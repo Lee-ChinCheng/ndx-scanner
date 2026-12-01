@@ -18,10 +18,16 @@ _CJK_CANDIDATES = ["Noto Sans CJK TC", "Noto Sans CJK SC", "Noto Sans CJK JP", "
 
 
 def _setup_fonts() -> None:
+    """Pick chart fonts that cover BOTH CJK and Latin/digits.
+
+    Noto Sans CJK covers both, so it goes first when installed. Droid Sans Fallback (the only CJK font on
+    some servers) has CJK but NO Latin letters, digits or punctuation: listed first it renders every axis
+    number, legend and 'Nasdaq-100' as blank, so DejaVu Sans must lead and Droid acts as the CJK fallback."""
     avail = {f.name for f in font_manager.fontManager.ttflist}
-    fams = [f for f in _CJK_CANDIDATES if f in avail] or ["DejaVu Sans"]
-    plt.rcParams["font.family"] = "sans-serif"
-    plt.rcParams["font.sans-serif"] = fams + ["DejaVu Sans"]
+    cjk = [f for f in _CJK_CANDIDATES if f in avail and f != "DejaVu Sans"]
+    full = [f for f in cjk if f.startswith("Noto Sans CJK")]
+    fams = (full + cjk + ["DejaVu Sans"]) if full else (["DejaVu Sans"] + cjk)
+    plt.rcParams["font.family"] = fams  # explicit list = per-glyph fallback, in order
     plt.rcParams["axes.unicode_minus"] = False
 
 
