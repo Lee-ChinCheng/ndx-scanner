@@ -1,6 +1,6 @@
 # Nasdaq-100 築底訊號掃描器
 
-每天自動抓取 concepts.docx 中列出的恐慌、廣度、信用/利率與跨資產指標，套用規則引擎
+每天自動抓取美國股市相關的恐慌、廣度、信用/利率與跨資產指標，套用規則引擎
 （10 條件追蹤表、階段 A/B/C、黃金×美元象限、四情境、危險組合），再交給本機 Ollama 上的
 gpt-oss:20b 撰寫判讀，最後輸出 PDF 到 `output/nasdaq_<日>.pdf`（台灣日期的「日」，每月同日覆蓋）。
 
@@ -44,53 +44,106 @@ MAILTO=""
 
 ## 設定
 
-- `.env`：`FRED_API_KEY`（建議，免費申請）。LLM 改走本機 Ollama，不再需要任何 API key。
+- `.env`：`FRED_API_KEY`。LLM 改走本機 Ollama，不再需要任何 API key。
 - `config.json` 的 `llm` 區塊：`model` 預設 `gpt-oss:20b`、`base_url` 預設 `http://localhost:11434`（Ollama）；`num_ctx` 須夠大（預設 32768），否則 Ollama 預設的 4096 會把約 30 KB 的指標快照截斷；`reasoning_effort` 設 `low` 以節省推理 token；`report.chart_days` 趨勢圖天數。
-- **LLM 失敗處理**：Ollama 未啟動、模型不存在、逾時或回應過短（會重試 1 次）時，報告第六章的結論直接寫「LLM啟用失敗」並附原因；其餘章節與寄信不受影響。`--no-llm` 則另寫「本次未呼叫 LLM」。
+- **LLM 失敗處理**：Ollama 未啟動、模型不存在、逾時或回應過短（會重試 1 次）時，報告第六章的結論直接寫「LLM啟用失敗」並附原因；其餘章節與寄信不受影響。
 - `config.json` 的 `ftd` 區塊：Follow-Through Day 偵測參數（修正門檻、FTD 窗口天數、最低漲幅等）；`ftd.enabled` 設 `false` 可關閉。
 
 ## 輸出
 
-| 路徑 | 內容 |
-|---|---|
-| `output/nasdaq_<日>.pdf` | 報告（總覽、三階段路線圖、Follow-Through Day、10 條件表、指標總表含來源與更新時間、趨勢圖、LLM 判讀、歷史軌跡、來源明細） |
-| `data/nasdaq_<日>.json` | 同一份資料的機器可讀快照 |
-| `data/history.csv` | 每日一列的指標歷史，供趨勢判讀與日後回測 |
-| `data/last_llm_input.json` | 最近一次送給 LLM 的完整輸入 |
-| `data/cache/` | Put/Call 逐日快取、成分股名單快取、圖檔 |
-| `logs/` | `scanner.log`（程式）與 `cron.log`（排程輸出） |
+- **`output/nasdaq_<日>.pdf`**：報告，內容包含
+  - 總覽、三階段路線圖、Follow-Through Day、10 條件表
+  - 指標總表（含來源與更新時間）、趨勢圖
+  - LLM 判讀、歷史軌跡、來源明細
+- **`data/nasdaq_<日>.json`**：同一份資料的機器可讀快照
+- **`data/history.csv`**：每日一列的指標歷史，供趨勢判讀與日後回測
+- **`data/last_llm_input.json`**：最近一次送給 LLM 的完整輸入
+- **`data/cache/`**：Put/Call 逐日快取、成分股名單快取、圖檔
+- **`logs/`**：`scanner.log`（程式）與 `cron.log`（排程輸出）
 
 ## User-Agent 注意事項（別把它統一掉）
 
 `scanner/http.py` 的預設 User-Agent 是瀏覽器字串，多數來源需要它才不會被擋；但有兩個來源**反而**會因為它失效，
 所以 `scanner/fetchers.py` 針對它們各自送 `ndx-scanner/1.0`（`_FRED_HEADERS`、`_YAHOO_HEADERS`）：
 
-| 來源 | 用瀏覽器 UA | 用 `ndx-scanner/1.0` |
-|---|---|---|
-| `fred.stlouisfed.org/graph/fredgraph.csv` | 連線被接受後不回應，耗盡 25 秒讀取逾時 → 觸發斷路器，整批 FRED 系列被跳過 | 0.1 秒回 200 |
-| `query1.finance.yahoo.com/v8/finance/chart/` | 429 限流 → 觸發斷路器，Brent／黃金／美元被降級成 BNO／GLD／UUP ETF 代理 | 正常回 200 |
+### FRED：`fred.stlouisfed.org/graph/fredgraph.csv`
+
+- **用瀏覽器 UA**：連線被接受後不回應，耗盡 25 秒讀取逾時 → 觸發斷路器，整批 FRED 系列被跳過
+- **用 `ndx-scanner/1.0`**：0.1 秒回 200
+
+### Yahoo：`query1.finance.yahoo.com/v8/finance/chart/`
+
+- **用瀏覽器 UA**：429 限流 → 觸發斷路器，Brent／黃金／美元被降級成 BNO／GLD／UUP ETF 代理
+- **用 `ndx-scanner/1.0`**：正常回 200
 
 2026-11-27 實測。改動 HTTP 層時請保留這兩組 header，否則 HY OAS 會再度缺值、跨資產指標會再度變成 ETF 代理。
 
 ## 資料來源與備援
 
-| 指標 | 主要來源 | 備援 |
-|---|---|---|
-| NDX、SOX、成分股收盤 | Nasdaq Data API | Yahoo Finance chart API |
-| VIX、VXN、VIX3M、VVIX、SKEW、OVX | Cboe CDN 歷史 CSV | — |
+沒有列出「備援」的項目，代表目前沒有備援來源。
+
+### 價格與市場廣度
+
+- **NDX、SOX、成分股收盤**
+  - 主要：Nasdaq Data API
+  - 備援：Yahoo Finance chart API
+- **Nasdaq-100 市場廣度**
+  - 主要：用成分股名單與各檔歷史價自行計算（非官方廣度）
+- **FTD 用日線（NDX 開高低收、QQQ 成交量、SPY）**
+  - 主要：Nasdaq Data API
+  - 缺值時：FTD 章節標「無資料」，不影響其他章節
+
+### 波動率與選擇權
+
+- **VIX、VXN、VIX3M、VVIX、SKEW、OVX**
+  - 主要：Cboe CDN 歷史 CSV
+- **Equity／Total／Index Put/Call**
+  - 主要：Cboe 每日市場統計 JSON（逐日快取，累積百分位樣本）
 
 VOLQ 已移除：公開來源自 2023-10 起全部停更，Nasdaq-100 恐慌面以 VXN 為主、VIX 為輔（含 VXN−VIX 價差）。
 
-| Equity/Total/Index Put/Call | Cboe 每日市場統計 JSON（逐日快取累積百分位樣本） | — |
-| HY OAS | FRED API（需 key）→ fredgraph.csv | CNN junk_bond_demand 代理（見下表）；兩者皆缺時條件標「無資料」 |
-| 10Y 名目 / 實質殖利率 | FRED | 美國財政部每日殖利率曲線 CSV |
-| 10Y 損益平衡通膨 | FRED | 名目 − 實質 推算 |
-| Brent、黃金、DXY | Yahoo Finance | ETF 代理：BNO、GLD、UUP（報告會明確標示「代理」） |
-| AAII 多空調查 | aaii.com 官方 sentiment.xls（1987 年起完整歷史） | aaii.com/sentimentsurvey/sent_results 網頁表格（約一年） |
-| CNN Fear & Greed | production.dataviz.cnn.io JSON（綜合分數 + 7 分項，250 日歷史） | — |
-| 垃圾債-投資級利差（HY OAS 代理） | CNN Fear & Greed 的 junk_bond_demand 分項 | HY OAS 缺值時自動用於條件 4 與危險組合 |
-| Nasdaq-100 市場廣度 | 成分股名單 + 各檔歷史價自行計算（非官方廣度） | — |
-| FTD 用日線：NDX 開高低收、QQQ 成交量、SPY | Nasdaq Data API | 無（缺值時 FTD 章節標「無資料」，不影響其他章節） |
+### 信用與利率
+
+- **高收益債 OAS（HY OAS）**
+  - 主要：FRED API（需 key）
+  - 備援：FRED 公開 CSV（`fredgraph.csv`）
+  - 仍缺值時：改用下方的 CNN 代理指標；兩者皆缺時，條件標「無資料」
+- **垃圾債與投資級債利差（HY OAS 代理）**
+  - 主要：CNN Fear & Greed 的 `junk_bond_demand` 分項
+  - 用途：HY OAS 缺值時，自動用於條件 4 與危險組合
+- **10 年期名目／實質殖利率**
+  - 主要：FRED API → FRED 公開 CSV
+  - 備援：美國財政部每日殖利率曲線 CSV
+- **10 年期損益平衡通膨率**
+  - 主要：FRED API → FRED 公開 CSV
+  - 備援：用名目殖利率減實質殖利率推算
+
+### 跨資產
+
+- **Brent、黃金、DXY**
+  - 主要：Yahoo Finance
+  - 備援：ETF 代理 BNO、GLD、UUP（報告會明確標示「代理」）
+
+### 市場情緒
+
+- **AAII 多空調查**
+  - 主要：aaii.com 官方 `sentiment.xls`（1987 年起完整歷史）
+  - 備援：aaii.com/sentimentsurvey/sent_results 網頁表格（約一年）
+  - 兩者都失敗時：使用本機快取 `data/cache/aaii_history.csv`（狀態標「可疑/停更」）
+- **CNN Fear & Greed**
+  - 主要：production.dataviz.cnn.io JSON（綜合分數 + 7 分項，250 日歷史）
+
+### 未抓取：NAAIM 經理人持倉指數
+
+本專案**目前沒有抓取** [NAAIM Exposure Index](https://naaim.org/programs/naaim-exposure-index/)，原因如下（2026-12-01 查詢，政策可能變動）：
+
+- **即時資料需付費**：官方自 2026-08-01 起改為訂閱制；符合資格的 NAAIM 會員仍可免費使用。
+- **免費資料太舊**：官方頁面註明資料延遲三個月，無法用來判斷目前是否築底。
+- **使用授權有限制**：官方頁面表示資料供追蹤使用（"for use in tracking only"），商業用途需取得明確許可。指數頁與 [FAQ](https://naaim.org/programs/naaim-exposure-index/faqs/) 未說明是否允許自動抓取，未說明不代表允許。
+
+日後若要加入，請先向 NAAIM（`naaim@naaim.org`）確認訂閱方案是否包含 API、是否允許自動抓取，
+以及能否放進寄給收件人的 PDF 報告。報告中的 AAII、CNN Fear & Greed、Put/Call 也是情緒面指標，
+但衡量對象不同，不能完全取代經理人持倉。
 
 ## Follow-Through Day（FTD）
 
