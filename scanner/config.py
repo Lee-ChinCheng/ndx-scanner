@@ -17,16 +17,17 @@ TZ_TW = ZoneInfo("Asia/Taipei")
 TZ_US = ZoneInfo("America/New_York")
 
 load_dotenv(ROOT / ".env")
-OPENROUTER_API_KEY = os.environ.get("OPENROUTER_API_KEY", "").strip()
 
 _DEFAULTS = {
     "llm": {
-        "model": "anthropic/claude-sonnet-5.5",
-        "fallback_model": "anthropic/claude-haiku-5.5",
+        "model": "gpt-oss:20b",
+        "base_url": "http://localhost:11434",
         "temperature": 0.2,
         "max_tokens": 8000,
+        "num_ctx": 32768,
         "reasoning_effort": "low",
-        "timeout_sec": 180,
+        "keep_alive": "5m",
+        "timeout_sec": 600,
     },
     "report": {
         "title": "Nasdaq-100 築底訊號掃描報告",

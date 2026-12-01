@@ -1,12 +1,10 @@
-"""OpenRouter client + the analyst system prompt."""
+"""Local Ollama (gpt-oss:20b) client + the analyst system prompt."""
 import json
 import logging
 import time
 from typing import Any, Dict, Optional, Tuple
 
 import requests
-
-from .config import OPENROUTER_API_KEY
 
 log = logging.getLogger(__name__)
 
@@ -53,58 +51,58 @@ Follow-Through Day（FTD，輸入的 follow_through_day 區塊）：William O'Ne
 （一句話）"""
 
 
-def _post(model: str, payload_messages, cfg: Dict[str, Any]) -> Tuple[Optional[str], Dict[str, Any]]:
-    url = "https://openrouter.ai/api/v1/chat/completions"
-    headers = {
-        "Authorization": f"Bearer {OPENROUTER_API_KEY}",
-        "Content-Type": "application/json",
-        "HTTP-Referer": "https://localhost/nasdaq-bottom-scanner",
-        "X-Title": "Nasdaq-100 Bottom Scanner",
-    }
-    body = {
-        "model": model,
-        "messages": payload_messages,
+# Shown in the PDF as the conclusion whenever the model could not produce one.
+LLM_FAILED_TEXT = "LLM啟用失敗"
+
+
+def _chat(messages, cfg: Dict[str, Any]) -> Tuple[str, Dict[str, Any]]:
+    """One non-streaming call to Ollama's native /api/chat. Raises on any failure."""
+    url = cfg.get("base_url", "http://localhost:11434").rstrip("/") + "/api/chat"
+    options = {
         "temperature": cfg.get("temperature", 0.2),
-        "max_tokens": cfg.get("max_tokens", 8000),
+        "num_predict": cfg.get("max_tokens", 8000),
+        # Ollama's default context (4096) would silently truncate the ~30 KB JSON snapshot.
+        "num_ctx": cfg.get("num_ctx", 32768),
     }
+    body = {"model": cfg["model"], "messages": messages, "stream": False,
+            "options": options, "keep_alive": cfg.get("keep_alive", "5m")}
     if cfg.get("reasoning_effort"):
-        body["reasoning"] = {"effort": cfg["reasoning_effort"]}
-    r = requests.post(url, headers=headers, json=body, timeout=cfg.get("timeout_sec", 180))
+        body["think"] = cfg["reasoning_effort"]  # gpt-oss takes "low" | "medium" | "high"
+    r = requests.post(url, json=body, timeout=cfg.get("timeout_sec", 600))
     if r.status_code != 200:
         raise RuntimeError(f"HTTP {r.status_code}: {r.text[:300]}")
     data = r.json()
-    if "error" in data:
+    if data.get("error"):
         raise RuntimeError(str(data["error"])[:300])
-    choice = data["choices"][0]
-    text = choice["message"]["content"] or ""
-    if choice.get("finish_reason") == "length":
+    text = (data.get("message") or {}).get("content") or ""
+    if data.get("done_reason") == "length":
         text += "\n\n（注意：模型輸出達到 max_tokens 上限而被截斷，請在 config.json 調高 llm.max_tokens）"
-    usage = data.get("usage", {})
-    return text, {"model": data.get("model", model), "usage": usage, "id": data.get("id")}
+    usage = {"prompt_tokens": data.get("prompt_eval_count"), "completion_tokens": data.get("eval_count")}
+    return text, {"model": data.get("model", cfg["model"]), "usage": usage}
 
 
 def analyze(snapshot: Dict[str, Any], cfg: Dict[str, Any]) -> Dict[str, Any]:
-    """Returns {'text': str|None, 'model': str, 'error': str|None, 'usage': dict}."""
-    if not OPENROUTER_API_KEY:
-        return {"text": None, "model": cfg.get("model"), "error": ".env 內沒有 OPENROUTER_API_KEY", "usage": {}}
+    """Returns {'text': str|None, 'model': str, 'error': str|None, 'usage': dict}.
+
+    On any failure (Ollama down, model missing, timeout, empty/too-short answer) 'text' is None
+    and 'error' holds the reason; the report then prints LLM_FAILED_TEXT as the conclusion."""
     user_msg = (
         "以下是今日自動抓取與計算的指標快照（JSON）。請依系統指示撰寫報告。\n\n"
-        "```json\n" + json.dumps(snapshot, ensure_ascii=False, default=str) + "\n```"
+        "```json\n" + json.dumps(snapshot, ensure_ascii=False, default=str) + "\n```\n\n"
+        "格式提醒：輸出必須恰好八個段落，標題逐字使用「## 1. 一句話結論」「## 2. 現況摘要」「## 3. 階段判斷」"
+        "「## 4. 跨資產情境判讀」「## 5. 危險訊號檢查」「## 6. 未來 3 到 5 個交易日觀察清單」"
+        "「## 7. 資料品質備註」「## 8. 免責聲明」（兩個井字號加編號），不要改寫或省略任何標題。"
     )
     messages = [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": user_msg}]
-    models = [cfg.get("model")]
-    if cfg.get("fallback_model") and cfg.get("fallback_model") != cfg.get("model"):
-        models.append(cfg["fallback_model"])
     last_err = None
-    for model in models:
-        for attempt in range(2):
-            try:
-                text, meta = _post(model, messages, cfg)
-                if text and len(text.strip()) > 100:
-                    return {"text": text.strip(), "model": meta["model"], "error": None, "usage": meta["usage"]}
-                last_err = "回應過短"
-            except Exception as e:  # noqa: BLE001
-                last_err = f"{model}: {e}"
-                log.warning("LLM call failed (%s attempt %d): %s", model, attempt + 1, e)
-                time.sleep(3)
+    for attempt in range(2):
+        try:
+            text, meta = _chat(messages, cfg)
+            if text and len(text.strip()) > 100:
+                return {"text": text.strip(), "model": meta["model"], "error": None, "usage": meta["usage"]}
+            last_err = "回應為空或過短（可能思考 token 用盡，可調高 llm.max_tokens）"
+        except Exception as e:  # noqa: BLE001
+            last_err = f"{cfg.get('model')}: {type(e).__name__}: {e}"
+        log.warning("LLM call failed (%s attempt %d): %s", cfg.get("model"), attempt + 1, last_err)
+        time.sleep(3)
     return {"text": None, "model": cfg.get("model"), "error": last_err, "usage": {}}
