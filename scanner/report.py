@@ -14,7 +14,7 @@ from reportlab.lib.styles import ParagraphStyle
 from reportlab.lib.units import mm
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
-from reportlab.platypus import (Image, KeepTogether, PageBreak, Paragraph, SimpleDocTemplate, Spacer, Table,
+from reportlab.platypus import (CondPageBreak, Image, KeepTogether, PageBreak, Paragraph, SimpleDocTemplate, Spacer, Table,
                                 TableStyle)
 
 from .config import TZ_TW, TZ_US
@@ -132,6 +132,12 @@ def build_pdf(path: Path, ctx: Dict[str, Any]) -> None:
         f"報告產生時間：台灣 {ctx['now_tw']:%Y-%m-%d %H:%M} (UTC+8)　｜　美東 {ctx['now_us']:%Y-%m-%d %H:%M} ({ctx['now_us']:%Z})"), st["sub"]))
     story.append(Paragraph(T(
         f"對應美股交易日（Nasdaq-100 最後收盤日）：{ctx['session_date']}　｜　檔名：{ctx['filename']}　｜　LLM：{ctx.get('model_name') or '未使用'}"), st["sub"]))
+    if ctx.get("as_of"):
+        story.append(Paragraph(T(
+            f"※ 補算報告：本報告重建 {ctx['as_of']} 20:30 台灣時間原應產出的報告，於 {ctx['now_tw']:%Y-%m-%d} 事後補跑；"
+            f"所有數據已回捲至該時點可取得的最後一個美股交易日（{ctx['session_date']}）收盤為止。"
+            "成分股名單用的是產出當日的名單（廣度有輕微存活者偏誤）；"
+            "CNN Fear &amp; Greed 的分項分數僅當日公布，補算時以「—」表示。"), st["sub"]))
     story.append(Spacer(1, 6))
 
     # ---- overview box
@@ -233,8 +239,8 @@ def build_pdf(path: Path, ctx: Dict[str, Any]) -> None:
 
     # ---- indicator table
     story.append(Paragraph(T("四、指標總表（數值、來源、資料更新時間）"), st["h1"]))
-    story.append(Paragraph(T("「來源更新」為資料源回報的 HTTP Last-Modified；來源未提供時，改列資料源最後一筆觀測日。「抓取時間」為本程式實際下載時刻。"), st["small"]))
-    head = [Paragraph(T(h, bold=True), st["cell"]) for h in ("分類", "指標", "數值", "前值", "變化", "來源", "來源更新 / 抓取時間", "狀態")]
+    story.append(Paragraph(T("「來源更新」為資料源回報的 HTTP Last-Modified；來源未提供時，改列資料源最後一筆觀測日。"), st["small"]))
+    head = [Paragraph(T(h, bold=True), st["cell"]) for h in ("分類", "指標", "數值", "前值", "變化", "來源", "來源更新", "狀態")]
     rows = [head]
     for r in ctx["rows"]:
         col = STATUS_COLOR.get(r["status"], "#333333")
@@ -242,7 +248,7 @@ def build_pdf(path: Path, ctx: Dict[str, Any]) -> None:
         lm = r.get("last_modified_str")
         if not lm or lm == "—":
             lm = f"資料日 {r['data_date']}" if r.get("data_date") and r["data_date"] != "—" else "—"
-        upd = (T(lm) + "<br/>" + T(r.get("fetched_at_str") or "—"))
+        upd = T(lm).replace(" · ", "<br/>")  # 台北時間一行、美東時間一行
         rows.append([Paragraph(T(r["group"]), st["cell"]), Paragraph(T(r["name"]), st["cell"]),
                      Paragraph(T(r["value_str"]), st["cellb"]), Paragraph(T(r["prev_str"]), st["cell"]),
                      Paragraph(_change_cell(r["change_str"]), st["cell"]),
@@ -259,6 +265,7 @@ def build_pdf(path: Path, ctx: Dict[str, Any]) -> None:
 
     # ---- charts
     if ctx.get("charts"):
+        story.append(CondPageBreak(75 * mm))  # 避免標題落在頁尾、圖表卻在下一頁
         story.append(Paragraph(T("五、趨勢圖（近 %d 個交易日）" % ctx.get("chart_days", 120)), st["h1"]))
         imgs = []
         for p in ctx["charts"]:
@@ -286,19 +293,24 @@ def build_pdf(path: Path, ctx: Dict[str, Any]) -> None:
             story.append(Spacer(1, 4))
             story.append(Paragraph(T(f"tokens：輸入 {u.get('prompt_tokens','—')}、輸出 {u.get('completion_tokens','—')}"), st["small"]))
     else:
-        story.append(Paragraph(T(f"本次 LLM 分析未能完成：{llm.get('error') or '未知原因'}。以上程式判定結果不受影響。"), st["body"]))
+        skipped = "--no-llm" in str(llm.get("error") or "")
+        story.append(Paragraph(T("本次未呼叫 LLM（--no-llm）。" if skipped else "LLM啟用失敗"), st["h2"] if not skipped else st["body"]))
+        if not skipped:
+            story.append(Paragraph(T(f"原因：{llm.get('error') or '未知原因'}。以上程式判定結果不受影響。"), st["small"]))
 
     # ---- history table
     hist = ctx.get("history_rows") or []
     if hist:
         story.append(Paragraph(T("七、近日歷史軌跡（每日一列，取自 data/history.csv）"), st["h1"]))
-        cols = [("date_tw", "台灣日期"), ("session_date", "交易日"), ("ndx_close", "NDX"), ("ndx_rsi14", "RSI"), ("vxn", "VXN"),
+        cols = [("session_date", "美東交易日"), ("ndx_close", "NDX"), ("ndx_rsi14", "RSI"), ("vxn", "VXN"),
                 ("breadth_pct50", "%>50DMA"), ("pcr_equity", "PCR"), ("hy_oas", "HY OAS"), ("real10", "10Y實質"),
                 ("dxy", "DXY"), ("gold", "黃金"), ("brent", "Brent"), ("fng_score", "F&G"), ("stage", "階段"), ("n_pass", "條件"), ("ftd_state", "FTD")]
         rows = [[Paragraph(T(h, bold=True), st["cell"]) for _, h in cols]]
         for h in hist[-15:]:
             rows.append([Paragraph(T(_fmt_hist(h.get(k))), st["cell"]) for k, _ in cols])
-        t = Table(rows, repeatRows=1)
+        # 欄寬依內容長度分配；最後一欄 FTD 狀態字串最長，吃掉剩餘寬度
+        widths = [w * mm for w in (17.2, 11.4, 9.6, 9.6, 17.2, 8.1, 12.6, 13, 11.5, 9.7, 10.5, 9.6, 7.4, 7.4)]
+        t = Table(rows, colWidths=widths + [W - sum(widths)], repeatRows=1)
         t.setStyle(_grid())
         story.append(t)
 

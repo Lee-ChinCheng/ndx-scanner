@@ -33,10 +33,15 @@ def upsert(row: Dict[str, Any]) -> pd.DataFrame:
     return df
 
 
-def recent(n: int = 15) -> List[Dict[str, Any]]:
+def recent(n: int = 15, upto: str = None) -> List[Dict[str, Any]]:
+    """Last n rows. `upto` (YYYY-MM-DD) drops later rows, so an --as-of backfill run
+    gets the history as it stood on that day instead of rows written after it."""
     if not HISTORY_CSV.exists():
         return []
-    df = pd.read_csv(HISTORY_CSV, dtype={"date_tw": str, "session_date": str, "stage": str, "ftd_state": str}).tail(n)
+    df = pd.read_csv(HISTORY_CSV, dtype={"date_tw": str, "session_date": str, "stage": str, "ftd_state": str})
+    if upto:
+        df = df[df["date_tw"] <= upto]
+    df = df.tail(n)
     out = []
     for _, r in df.iterrows():
         d = {}

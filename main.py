@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Nasdaq-100 bottom-signal scanner: fetch indicators -> rule engine -> LLM -> PDF report.
+"""Nasdaq-100 bottom-signal scanner: fetch indicators -> rule engine -> LLM (Ollama) -> PDF report.
 
 Usage:  .venv/bin/python main.py [--no-llm] [--no-breadth] [--no-email] [--date YYYY-MM-DD]
+        .venv/bin/python main.py --as-of 2026-11-23      # backfill a missed day (no email)
 Output: output/nasdaq_<day>.pdf (Taiwan date), data/nasdaq_<day>.json, data/history.csv
 """
 import argparse
@@ -10,7 +11,7 @@ import logging
 import os
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from logging.handlers import RotatingFileHandler
 from typing import Any, Dict, List, Optional
 
@@ -51,6 +52,69 @@ def _fmt_dt(dt: Optional[datetime]) -> str:
     return f"{dt.astimezone(TZ_TW):%m/%d %H:%M} 台北 · {dt.astimezone(TZ_US):%m/%d %H:%M} 美東"
 
 
+def _cut(obj, ts: pd.Timestamp):
+    """Drop rows dated after ts from a Series/DataFrame indexed by date."""
+    if obj is None or not hasattr(obj, "index") or len(obj) == 0:
+        return obj
+    return obj[obj.index <= ts]
+
+
+_FNG_BANDS = ((25, "Extreme Fear"), (45, "Fear"), (55, "Neutral"), (75, "Greed"), (101, "Extreme Greed"))
+
+
+def _fng_rating(score: Optional[float]) -> Optional[str]:
+    """CNN's published Fear & Greed bands, used to restate a past day's rating on backfill."""
+    if score is None or score != score:
+        return None
+    for hi, label in _FNG_BANDS:
+        if score < hi:
+            return label
+    return None
+
+
+def truncate_as_of(R: Dict[str, fetchers.Fetched], breadth_df: pd.DataFrame, as_of) -> pd.DataFrame:
+    """Rewind every fetched series to reproduce the 20:30 Taiwan run of `as_of`.
+
+    That run happens at 07:30 US Eastern on the same calendar day, i.e. before that day's
+    US open, so the newest data it could ever have seen is the previous US session. We
+    therefore cut at as_of - 1 day, which keeps the history convention already in
+    history.csv (date_tw 2026-11-20 holds the 2026-11-19 close).
+
+    Every adapter returns full history and the metric layer only reads the tail (.iloc[-1],
+    rolling windows), so cutting the tail is enough to reproduce a past run. What cannot be
+    rewound is noted on each record: provenance timestamps stay as the real fetch time, the
+    constituent list is today's (slight survivorship bias in breadth), and CNN's
+    per-component 0-100 scores are only published for the current day.
+    """
+    ts = pd.Timestamp(as_of) - pd.Timedelta(days=1)
+    for rec in R.values():
+        if not isinstance(rec, fetchers.Fetched):
+            continue
+        rec.series = _cut(rec.series, ts)
+        for k in ("total", "index", "bull", "neutral"):
+            if k in rec.extra:
+                rec.extra[k] = _cut(rec.extra[k], ts)
+        if "frame" in rec.extra:
+            rec.extra["frame"] = _cut(rec.extra["frame"], ts)
+        if rec.key == "fng":
+            comps = rec.extra.get("components") or {}
+            for c in comps.values():
+                c["series"] = _cut(c.get("series"), ts)
+                cs = c["series"]
+                c["value"] = float(cs.iloc[-1]) if cs is not None and len(cs) else None
+                # CNN publishes the normalised 0-100 component score for today only.
+                c["score"], c["rating"] = None, None
+            s = rec.series
+            if len(s):
+                rec.extra["rating"] = _fng_rating(float(s.iloc[-1]))
+                for key, back in (("previous_1_week", 7), ("previous_1_month", 30)):
+                    w = s[s.index <= ts - pd.Timedelta(days=back)]
+                    rec.extra[key] = float(w.iloc[-1]) if len(w) else None
+        cut = f"補算：資料截至 {ts:%Y-%m-%d} 為止"
+        rec.note = f"{rec.note}（{cut}）" if rec.note else cut
+    return _cut(breadth_df, ts) if len(breadth_df) else breadth_df
+
+
 def make_row(rec: fetchers.Fetched, value: Optional[float] = None, prev: Optional[float] = None, nd: int = 2,
              unit: str = "", change_pct: bool = False, name: Optional[str] = None, group: Optional[str] = None,
              note: Optional[str] = None, status: Optional[str] = None) -> Dict[str, Any]:
@@ -81,9 +145,14 @@ def run(args) -> int:
     t0 = time.time()
     now_utc = datetime.now(timezone.utc)
     now_tw, now_us = now_utc.astimezone(TZ_TW), now_utc.astimezone(TZ_US)
-    run_date = datetime.strptime(args.date, "%Y-%m-%d").date() if args.date else now_tw.date()
+    as_of = datetime.strptime(args.as_of, "%Y-%m-%d").date() if args.as_of else None
+    if args.date:
+        run_date = datetime.strptime(args.date, "%Y-%m-%d").date()
+    else:
+        run_date = as_of or now_tw.date()
     fname = f"{cfg['report']['filename_prefix']}{run_date.day}"
-    log.info("=== run start %s (TW) / %s (US) -> %s.pdf", now_tw.strftime("%F %T"), now_us.strftime("%F %T %Z"), fname)
+    log.info("=== run start %s (TW) / %s (US) -> %s.pdf%s", now_tw.strftime("%F %T"), now_us.strftime("%F %T %Z"),
+             fname, f" [backfill as-of {as_of}]" if as_of else "")
 
     # ------------------------------------------------------------------ fetch
     R: Dict[str, fetchers.Fetched] = {}
@@ -143,6 +212,12 @@ def run(args) -> int:
             log.exception("breadth failed: %s", e)
             breadth_meta = {"error": str(e)[:200]}
     log.info("fetch done in %.0fs", time.time() - t0)
+
+    # ---------------------------------------------------- backfill: rewind every series to as_of
+    if as_of:
+        breadth_df = truncate_as_of(R, breadth_df, as_of)
+        log.info("backfill: reproducing the %s 20:30 TW run; data cut at %s, NDX last session=%s",
+                 as_of, as_of - timedelta(days=1), R["ndx"].last_date if R["ndx"].ok else "—")
 
     # ------------------------------------------------------------------ metrics
     m: Dict[str, Any] = {}
@@ -349,7 +424,7 @@ def run(args) -> int:
         history.upsert(hist_row)
     except Exception as e:  # noqa: BLE001
         log.exception("history write failed: %s", e)
-    hist_rows = history.recent(cfg["history_days_for_llm"])
+    hist_rows = history.recent(cfg["history_days_for_llm"], upto=run_date.isoformat() if as_of else None)
 
     # ------------------------------------------------------------------ LLM
     llm_result: Dict[str, Any] = {"text": None, "model": cfg["llm"]["model"], "error": "已以 --no-llm 略過", "usage": {}}
@@ -357,6 +432,9 @@ def run(args) -> int:
         snapshot = {
             "generated_at": {"taiwan": now_tw.strftime("%Y-%m-%d %H:%M %Z"), "us_eastern": now_us.strftime("%Y-%m-%d %H:%M %Z")},
             "latest_us_session_date": session_date,
+            **({"backfill": {"as_of_taiwan_date": run_date.isoformat(),
+                             "note": "這是補算報告：所有數據已回捲到該日收盤為止，請只用這些資料判讀，不要提及之後發生的事。"}}
+               if as_of else {}),
             "metrics": m,
             "indicator_status": [{"name": r["name"], "status": r["status"], "data_date": r["data_date"], "note": r["note"]} for r in rows],
             "rule_engine": {k: sc[k] for k in ("stage", "stage_text", "stage_reasons", "stage_checks", "n_pass", "n_auto", "quadrant", "scenarios", "danger")}
@@ -374,6 +452,7 @@ def run(args) -> int:
     # ------------------------------------------------------------------ JSON snapshot
     out_json = {
         "generated_tw": now_tw.isoformat(), "generated_us": now_us.isoformat(), "run_date_tw": run_date.isoformat(),
+        "as_of": as_of.isoformat() if as_of else None,
         "session_date": session_date, "filename": fname, "metrics": m, "scoring": sc, "ftd": ftd_res, "rows": rows,
         "breadth_meta": breadth_meta, "llm": llm_result, "duration_sec": round(time.time() - t0, 1),
     }
@@ -384,6 +463,7 @@ def run(args) -> int:
     # ------------------------------------------------------------------ PDF
     pdf_tmp = OUTPUT_DIR / f".{fname}.pdf.tmp"
     ctx = {"title": cfg["report"]["title"], "now_tw": now_tw, "now_us": now_us, "session_date": session_date, "filename": f"{fname}.pdf",
+           "as_of": as_of.isoformat() if as_of else None,
            "scoring": sc, "rows": rows, "charts": chart_paths, "chart_days": cfg["report"]["chart_days"], "llm": llm_result,
            "model_name": llm_result.get("model"), "history_rows": hist_rows, "ftd": ftd_res}
     build_pdf(pdf_tmp, ctx)
@@ -394,7 +474,9 @@ def run(args) -> int:
 
     # ------------------------------------------------------------------ email
     ncfg = cfg.get("notify", {})
-    if ncfg.get("enabled") and not args.no_email:
+    if as_of and not args.email:
+        log.info("backfill: email skipped (pass --email to send a backfilled report)")
+    elif ncfg.get("enabled") and not args.no_email:
         subject = f"{cfg['report']['title']} {run_date.isoformat()} — {sc['stage']}（{sc['n_pass']}/{sc['n_auto']}）"
         body = (f"{cfg['report']['title']}\n"
                 f"產出時間：{now_tw:%Y-%m-%d %H:%M} 台灣 / {now_us:%Y-%m-%d %H:%M %Z} 美東\n"
@@ -408,10 +490,17 @@ def run(args) -> int:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--no-llm", action="store_true", help="skip the OpenRouter call")
+    ap.add_argument("--no-llm", action="store_true", help="skip the Ollama LLM call")
     ap.add_argument("--no-breadth", action="store_true", help="skip 100-constituent breadth fetch (faster)")
     ap.add_argument("--no-email", action="store_true", help="do not email the PDF after it is built")
     ap.add_argument("--date", help="override Taiwan run date (YYYY-MM-DD) used for the file name")
+    ap.add_argument("--as-of", dest="as_of", metavar="YYYY-MM-DD",
+                    help="backfill the report that should have run at 20:30 Taiwan time on this date: every "
+                         "fetched series is rewound to the previous day (the last US session that run could "
+                         "have seen) before metrics, stage, FTD and the LLM commentary are computed. Also sets "
+                         "the run date / file name. Does not email unless --email is given.")
+    ap.add_argument("--email", action="store_true",
+                    help="send the email even for an --as-of backfill run")
     args = ap.parse_args()
     setup_logging()
     try:
