@@ -1,8 +1,8 @@
 # Nasdaq-100 築底訊號掃描器
 
 每天自動抓取 concepts.docx 中列出的恐慌、廣度、信用/利率與跨資產指標，套用規則引擎
-（10 條件追蹤表、階段 A/B/C、黃金×美元象限、四情境、危險組合），再交給 OpenRouter 上的
-LLM 撰寫判讀，最後輸出 PDF 到 `output/nasdaq_<日>.pdf`（台灣日期的「日」，每月同日覆蓋）。
+（10 條件追蹤表、階段 A/B/C、黃金×美元象限、四情境、危險組合），再交給本機 Ollama 上的
+gpt-oss:20b 撰寫判讀，最後輸出 PDF 到 `output/nasdaq_<日>.pdf`（台灣日期的「日」，每月同日覆蓋）。
 
 ## 執行
 
@@ -11,20 +11,42 @@ LLM 撰寫判讀，最後輸出 PDF 到 `output/nasdaq_<日>.pdf`（台灣日期
 .venv/bin/python main.py --no-llm        # 不呼叫 LLM
 .venv/bin/python main.py --no-breadth    # 略過 100 檔成分股廣度計算（快很多）
 .venv/bin/python main.py --date 2026-11-08   # 指定檔名用的台灣日期
+.venv/bin/python main.py --as-of 2026-11-23  # 補算停擺那天的報告（預設不寄信）
 ./run.sh                                 # crontab 用的包裝（flock 防重疊，log 到 logs/cron.log）
 ```
+
+### 補算停擺的日子（`--as-of`）
+
+`--date` 只改檔名，抓取邏輯一律取「最新值」，所以單用它補舊日期會把今天的數值貼上過去的日期標籤。
+`--as-of YYYY-MM-DD` 才是真正的補算：重建「該日 20:30 台灣時間原本會產出的報告」。
+因為那個時點是美東 07:30、當天美股還沒開盤，程式會把所有序列回捲到**前一天**為止
+（也就是該次執行最多能看到的最後一個美股交易日），與 `history.csv` 既有慣例一致
+（`date_tw` 2026-11-20 這列存的是 2026-11-19 的收盤）。
+
+各轉接器本來就回傳完整歷史、指標層只讀尾端（`.iloc[-1]`、滾動窗），所以截斷尾端就足以重現過去的執行；
+`history.csv` 與送給 LLM 的歷史也會濾掉該日之後的列。無法回捲的部分會在報告開頭標明：
+
+- 成分股名單用補跑當日的名單，廣度有輕微存活者偏誤。
+- CNN Fear & Greed 的 7 項分項分數只公布當日值，補算時顯示「—」；綜合分數、評級與一週前／一月前的值由歷史序列回推。
+- Put/Call 以 `data/cache/pcr_history.csv` 的逐日快取為準，快取沒涵蓋到的日子會缺值。
+
+補算預設**不寄信**（避免把舊報告當成今天的寄出去），要寄請加 `--email`。
 
 排程（台灣時間週一到週五 20:30，美股開盤前 1～2 小時，前一交易日所有資料已齊）：
 
 ```
-30 20 * * 1-5 /home/kk15/webspider/run.sh
+MAILTO=""
+30 20 * * 1-5 /home/cclee/ndx-scanner/run.sh
 ```
+
+`run.sh` 自己會 `cd` 到專案目錄並設定 `TZ=Asia/Taipei`，所以 crontab 只需要絕對路徑。
+`MAILTO=""` 是避免 cron 另外寄本機信；程式輸出都進 `logs/cron.log`。
 
 ## 設定
 
-- `.env`：`OPENROUTER_API_KEY`（必要）、`FRED_API_KEY`（建議，免費申請）。
-- `config.json`：`llm.model` 預設 `anthropic/claude-sonnet-5.5`，失敗時改用 `llm.fallback_model`；
-  `reasoning_effort` 設 `low` 以節省推理 token；`report.chart_days` 趨勢圖天數。
+- `.env`：`FRED_API_KEY`（建議，免費申請）。LLM 改走本機 Ollama，不再需要任何 API key。
+- `config.json` 的 `llm` 區塊：`model` 預設 `gpt-oss:20b`、`base_url` 預設 `http://localhost:11434`（Ollama）；`num_ctx` 須夠大（預設 32768），否則 Ollama 預設的 4096 會把約 30 KB 的指標快照截斷；`reasoning_effort` 設 `low` 以節省推理 token；`report.chart_days` 趨勢圖天數。
+- **LLM 失敗處理**：Ollama 未啟動、模型不存在、逾時或回應過短（會重試 1 次）時，報告第六章的結論直接寫「LLM啟用失敗」並附原因；其餘章節與寄信不受影響。`--no-llm` 則另寫「本次未呼叫 LLM」。
 - `config.json` 的 `ftd` 區塊：Follow-Through Day 偵測參數（修正門檻、FTD 窗口天數、最低漲幅等）；`ftd.enabled` 設 `false` 可關閉。
 
 ## 輸出
@@ -38,6 +60,18 @@ LLM 撰寫判讀，最後輸出 PDF 到 `output/nasdaq_<日>.pdf`（台灣日期
 | `data/cache/` | Put/Call 逐日快取、成分股名單快取、圖檔 |
 | `logs/` | `scanner.log`（程式）與 `cron.log`（排程輸出） |
 
+## User-Agent 注意事項（別把它統一掉）
+
+`scanner/http.py` 的預設 User-Agent 是瀏覽器字串，多數來源需要它才不會被擋；但有兩個來源**反而**會因為它失效，
+所以 `scanner/fetchers.py` 針對它們各自送 `ndx-scanner/1.0`（`_FRED_HEADERS`、`_YAHOO_HEADERS`）：
+
+| 來源 | 用瀏覽器 UA | 用 `ndx-scanner/1.0` |
+|---|---|---|
+| `fred.stlouisfed.org/graph/fredgraph.csv` | 連線被接受後不回應，耗盡 25 秒讀取逾時 → 觸發斷路器，整批 FRED 系列被跳過 | 0.1 秒回 200 |
+| `query1.finance.yahoo.com/v8/finance/chart/` | 429 限流 → 觸發斷路器，Brent／黃金／美元被降級成 BNO／GLD／UUP ETF 代理 | 正常回 200 |
+
+2026-11-27 實測。改動 HTTP 層時請保留這兩組 header，否則 HY OAS 會再度缺值、跨資產指標會再度變成 ETF 代理。
+
 ## 資料來源與備援
 
 | 指標 | 主要來源 | 備援 |
@@ -48,7 +82,7 @@ LLM 撰寫判讀，最後輸出 PDF 到 `output/nasdaq_<日>.pdf`（台灣日期
 VOLQ 已移除：公開來源自 2023-10 起全部停更，Nasdaq-100 恐慌面以 VXN 為主、VIX 為輔（含 VXN−VIX 價差）。
 
 | Equity/Total/Index Put/Call | Cboe 每日市場統計 JSON（逐日快取累積百分位樣本） | — |
-| HY OAS | FRED API（需 key）→ fredgraph.csv | 無（缺值時條件標「無資料」） |
+| HY OAS | FRED API（需 key）→ fredgraph.csv | CNN junk_bond_demand 代理（見下表）；兩者皆缺時條件標「無資料」 |
 | 10Y 名目 / 實質殖利率 | FRED | 美國財政部每日殖利率曲線 CSV |
 | 10Y 損益平衡通膨 | FRED | 名目 − 實質 推算 |
 | Brent、黃金、DXY | Yahoo Finance | ETF 代理：BNO、GLD、UUP（報告會明確標示「代理」） |
@@ -73,7 +107,7 @@ VOLQ 已移除：公開來源自 2023-10 起全部停更，Nasdaq-100 恐慌面�
 
 每次報告 PDF 產出後，`scanner/notifier.py` 會透過 SMTP over SSL（預設 `smtp.gmail.com:465`）把 PDF 當附件寄給 `.env` 的 `NOTIFY_RECIPIENTS`（逗號分隔多人；未設定時才改讀 `config.json` 的 `notify.recipients`）。
 
-- 帳密與收件人都放在 `.env`：`EVAS_EMAIL`（寄件人／登入帳號）、`EVAS_PASSWORD`（Gmail／Workspace 須用應用程式密碼）、`NOTIFY_RECIPIENTS`（收件人）。
+- 帳密與收件人都放在 `.env`：`SMTP_SENDER`（寄件人／登入帳號）、`SMTP_APP_PASS`（Gmail／Workspace 須用 16 碼應用程式密碼）、`NOTIFY_RECIPIENTS`（收件人）。舊名稱 `EVAS_EMAIL` / `EVAS_PASSWORD` 仍可用作後備。
 - `.env` 已被 `.gitignore` 排除；請參考 `.env.example` 複製一份填入實際值。
 - 關閉：`config.json` 設 `notify.enabled: false`，或單次執行加 `--no-email`。
 - 寄信失敗只記到 log（`logs/scanner.log`），不會讓整次掃描失敗；連線錯誤會重試 3 次。
