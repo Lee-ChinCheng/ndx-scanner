@@ -26,8 +26,14 @@ _DEFAULTS = {
         "max_tokens": 8000,
         "num_ctx": 32768,
         "reasoning_effort": "low",
-        "keep_alive": "5m",
+        "keep_alive": "30m",
         "timeout_sec": 600,
+        "primary": {
+            "enabled": False,
+            "base_url": "http://localhost:8082",
+            "model": "gpt-oss-20b-MXFP4.gguf",
+            "timeout_sec": 600,
+        },
     },
     "report": {
         "title": "Nasdaq-100 築底訊號掃描報告",
