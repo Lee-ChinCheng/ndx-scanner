@@ -45,20 +45,21 @@ MAILTO=""
 ## 設定
 
 - `.env`：`FRED_API_KEY`。LLM 改走本機 Ollama，不再需要任何 API key。
-- `config.json` 的 `llm` 區塊：`model` 預設 `gpt-oss:20b`、`base_url` 預設 `http://localhost:11434`（Ollama）；`num_ctx` 須夠大（預設 32768），否則 Ollama 預設的 4096 會把約 30 KB 的指標快照截斷；`reasoning_effort` 設 `low` 以節省推理 token；`report.chart_days` 趨勢圖天數。
+- **LLM 來源**：預設直接使用本機 Ollama `gpt-oss:20b`，不會嘗試 llama-server。`config.json` 的 `llm.primary`（llama.cpp `llama-server`，`http://localhost:8082`）預設為 `enabled=false`；若設為 `true`，會先試它，失敗時自動退回 Ollama。目前停用的原因：該伺服器每個 slot 只有 8192 token context，放不下約 17k token 的快照。
+- `config.json` 的 `llm` 區塊（以下為 Ollama 備用設定）：`model` 預設 `gpt-oss:20b`、`base_url` 預設 `http://localhost:11434`（Ollama）；`num_ctx` 須夠大（預設 32768），否則 Ollama 預設的 4096 會把約 30 KB 的指標快照截斷；`reasoning_effort` 設 `low` 以節省推理 token；`report.chart_days` 趨勢圖天數。
 - **LLM 失敗處理**：Ollama 未啟動、模型不存在、逾時或回應過短（會重試 1 次）時，報告第六章的結論直接寫「LLM啟用失敗」並附原因；其餘章節與寄信不受影響。
 - `config.json` 的 `ftd` 區塊：Follow-Through Day 偵測參數（修正門檻、FTD 窗口天數、最低漲幅等）；`ftd.enabled` 設 `false` 可關閉。
 
 ## 輸出
 
 - **`output/nasdaq_<日>.pdf`**：報告，內容包含
-  - 總覽、三階段路線圖、Follow-Through Day、10 條件表
+  - 總覽、三階段路線圖、Follow-Through Day、Distribution Days、10 條件表
   - 指標總表（含來源與更新時間）、趨勢圖
   - LLM 判讀、歷史軌跡、來源明細
 - **`data/nasdaq_<日>.json`**：同一份資料的機器可讀快照
 - **`data/history.csv`**：每日一列的指標歷史，供趨勢判讀與日後回測
 - **`data/last_llm_input.json`**：最近一次送給 LLM 的完整輸入
-- **`data/cache/`**：Put/Call 逐日快取、成分股名單快取、圖檔
+- **`data/cache/`**：Put/Call 逐日快取、AAII 調查快取、成分股名單快取、圖檔（含 `dd_chart.png` 賣壓日圖）
 - **`logs/`**：`scanner.log`（程式）與 `cron.log`（排程輸出）
 
 ## User-Agent 注意事項（別把它統一掉）
@@ -124,6 +125,12 @@ VOLQ 已移除：公開來源自 2023-10 起全部停更，Nasdaq-100 恐慌面�
   - 主要：Yahoo Finance
   - 備援：ETF 代理 BNO、GLD、UUP（報告會明確標示「代理」）
 
+### Distribution Days（賣壓日）
+
+- **QQQ、SPY 日線（價量都用 ETF 自己的資料）**
+  - 主要：Nasdaq Data API（與 FTD 共用同一份資料，不需額外金鑰）
+  - 缺值時：賣壓日章節標「無資料」，不影響其他章節
+
 ### 市場情緒
 
 - **AAII 多空調查**
@@ -141,6 +148,10 @@ VOLQ 已移除：公開來源自 2023-10 起全部停更，Nasdaq-100 恐慌面�
 - **免費資料太舊**：官方頁面註明資料延遲三個月，無法用來判斷目前是否築底。
 - **使用授權有限制**：官方頁面表示資料供追蹤使用（"for use in tracking only"），商業用途需取得明確許可。指數頁與 [FAQ](https://naaim.org/programs/naaim-exposure-index/faqs/) 未說明是否允許自動抓取，未說明不代表允許。
 
+報告的「指標總表」最後一列保留了 NAAIM 的佔位列：來源更新寫「無免費公開來源」、數值寫 `none`、狀態為「未接入」。
+這一列由 `main.py` 的 `_naaim_placeholder_row()` 產生，狀態用 `pending`，所以不會算成抓取失敗，也不會送給 LLM。
+待訂閱並取得 API 後，在 `scanner/fetchers.py` 新增轉接器、改用 `make_row()` 產生這一列，並移除佔位函式。
+
 日後若要加入，請先向 NAAIM（`naaim@naaim.org`）確認訂閱方案是否包含 API、是否允許自動抓取，
 以及能否放進寄給收件人的 PDF 報告。報告中的 AAII、CNN Fear & Greed、Put/Call 也是情緒面指標，
 但衡量對象不同，不能完全取代經理人持倉。
@@ -155,6 +166,23 @@ VOLQ 已移除：公開來源自 2023-10 起全部停更，Nasdaq-100 恐慌面�
 - 每次執行從兩年日線重算，不保存狀態檔。報告另列出近兩年同一規則回算的 FTD 紀錄。
 - 規則依 [tradermonty/claude-trading-skills](https://github.com/tradermonty/claude-trading-skills) 的 ftd-detector 方法文件（MIT 授權）重新實作；
   刻意不輸出原方法的建議持股水位，也不引用其未附出處的失敗率統計。
+
+## Distribution Days（賣壓日）
+
+`scanner/distribution.py` 實作 IBD 風格的賣壓累積監控，獨立於三階段判定、FTD 與 10 項條件，**不計分**：
+
+- 賣壓日：QQQ 收盤較前一日跌 0.2% 以上，且成交量**大於**前一個完整交易日。半日市（感恩節次日、12/24、7/3）當天與其次一日，改與最近一個完整交易日比較。
+- 有效期：自該日起 25 個交易日內有效（第 25 天仍計入，第 26 天移出）。期間盤中最高價達該日收盤的 +5% 即失效；5% 漲幅若發生在 25 日窗口之後，算過期。
+- 計數：d5／d15／d25 為近 5／15／25 個交易日仍有效的賣壓日數量。
+- 風險等級：正常（d25 ≤ 2）、留意（d25 ≥ 3）、偏高（d25 ≥ 5 或 d15 ≥ 3 或 d5 ≥ 2）、嚴重（d25 ≥ 6 或 d15 ≥ 4，或跌破均線且 d25 ≥ 5）。QQQ 為主、SPY 對照，兩者共用門檻。
+- 資料與報告的「對應美股交易日」對齊：ETF 日線若已有較新的一天（指數資料尚未更新），會截到該日為止。
+- 規則依 [tradermonty/claude-trading-skills](https://github.com/tradermonty/claude-trading-skills) 的 ibd-distribution-day-monitor 方法文件（MIT 授權）重新實作。
+  刻意不輸出原方法的 TQQQ／QQQ 建議持股比例與停損，也不處理原方法 v1 標明不納入的「停滯日」。
+- **均線過濾的詮釋**：原文件的旗標名稱是「低於 21EMA 或 50MA」，內文卻寫「兩條均線都在最新收盤之下」，兩者互相矛盾。
+  這裡採旗標名稱的字面意思：QQQ 收盤跌破 21EMA **或** 50SMA 任一條，即視為跌破均線。
+- 風險等級是啟發式的經驗規則，不是事件機率，也沒有經過本專案的回測；QQQ 是 Nasdaq-100 的 ETF 代理，計數不等於官方指數的計數。
+- 設定：`config.json` 的 `distribution` 區塊（`enabled` 設 `false` 可關閉；`drop_pct`、`expire_sessions`、`invalidation_gain_pct`、`invalidation_price` 可調）。
+  `data/history.csv` 另記 `dd_d25`（QQQ 的 d25）與 `dd_risk`，舊資料沒有這兩欄的值。
 
 ## Email 通知
 
