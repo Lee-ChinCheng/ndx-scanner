@@ -137,6 +137,51 @@ def _dd_for_llm(dd: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
             "spy": {k: dd["reference"].get(k) for k in keep}}
 
 
+# 判斷「最新交易日」用的股票類每日行情：只含已收盤的交易日，不含期貨的盤中資料（Yahoo 的期貨在美東清晨就會出現當天日期）。
+_SESSION_KEYS = ("ndx", "sox", "vxn", "vix", "vix3m", "vvix", "skew", "breadth", "qqq_volume", "spy")
+_FRED_KEYS = ("hy_oas", "y10", "real10", "bei10")
+
+
+def data_quality_md(rows: List[Dict[str, Any]], trading_days: List[str]) -> str:
+    """第 7 段「資料品質備註」：由程式判斷哪些指標不是最新交易日的資料（不交給 LLM）。
+
+    基準日 = _SESSION_KEYS 中最新的資料日；落後天數 = 介於資料日（不含）與基準日（含）之間的交易日數，
+    交易日取自 QQQ／NDX 的日線，所以週末與休市日不會被算成落後。資料日比基準日新的指標（期貨）不算落後。
+    抓取失敗或本次略過的指標另外列出；狀態為 pending（未接入，例如 NAAIM）的佔位列不列入。"""
+    days = sorted(set(trading_days))
+    ref = max((r["data_date"] for r in rows if r.get("key") in _SESSION_KEYS and r.get("data_date") not in (None, "", "—")), default=None)
+    if not ref:
+        return "- 無法判斷最新交易日（股票類每日行情皆無資料），本次無法檢查資料是否落後。"
+    lines = [f"以最新已收盤的美股交易日 **{ref}** 為基準（取自 NDX、SOX、Cboe 波動率指數、QQQ、SPY 等每日行情的最新日期）。", ""]
+    lag, missing = [], []
+    for r in rows:
+        if r.get("status") == "pending":
+            continue
+        dd = r.get("data_date")
+        if r.get("status") in ("failed", "skipped") or dd in (None, "", "—"):
+            missing.append(f"- {r['name']}：本次{'略過' if r.get('status') == 'skipped' else '抓取失敗'}，無資料")
+            continue
+        if dd >= ref:
+            continue
+        n = sum(1 for d in days if dd < d <= ref)
+        if n == 0:
+            continue
+        why = []
+        if r["key"] == "aaii_bear":
+            why.append("每週調查，週四公布")
+        elif r["key"] in _FRED_KEYS:
+            why.append("FRED／財政部資料通常比交易日晚 1 天公布")
+        if r.get("status") == "stale":
+            why.append("本次使用本機快取")
+        elif r.get("status") == "fallback":
+            why.append("本次使用備援來源")
+        lag.append(f"- {r['name']}：資料日 {dd}，落後 {n} 個交易日" + (f"（{'；'.join(why)}）" if why else ""))
+    lines += lag or ["- 沒有落後的指標，皆為基準日或更新的資料。"]
+    if missing:
+        lines += [""] + missing
+    return "\n".join(lines)
+
+
 def _naaim_placeholder_row() -> Dict[str, Any]:
     """NAAIM 經理人持倉指數的佔位列：官方已改為訂閱制，免費資料延遲三個月，目前不抓取（原因見 README）。
     之後訂閱並取得 API 後，改成由 fetchers 抓取並用 make_row 產生，本函式即可移除。
@@ -489,35 +534,42 @@ def run(args) -> int:
     hist_rows = history.recent(cfg["history_days_for_llm"], upto=run_date.isoformat() if as_of else None)
 
     # ------------------------------------------------------------------ LLM
-    llm_result: Dict[str, Any] = {"text": None, "model": cfg["llm"]["model"], "error": "已以 --no-llm 略過", "usage": {}}
-    if not args.no_llm:
-        snapshot = {
-            "generated_at": {"taiwan": now_tw.strftime("%Y-%m-%d %H:%M %Z"), "us_eastern": now_us.strftime("%Y-%m-%d %H:%M %Z")},
-            "latest_us_session_date": session_date,
-            **({"backfill": {"as_of_taiwan_date": run_date.isoformat(),
-                             "note": "這是補算報告：所有數據已回捲到該日收盤為止，請只用這些資料判讀，不要提及之後發生的事。"}}
-               if as_of else {}),
-            "metrics": m,
-            "indicator_status": [{"name": r["name"], "status": r["status"], "data_date": r["data_date"], "note": r["note"]} for r in rows if r["status"] != "pending"],
-            "rule_engine": {k: sc[k] for k in ("stage", "stage_text", "stage_reasons", "stage_checks", "n_pass", "n_auto", "quadrant", "scenarios", "danger")}
-            | {"conditions": [{"name": c["name"], "status": c["status"], "evidence": c["evidence"]} for c in sc["conditions"]]},
-            "follow_through_day": ({k: v for k, v in ftd_res.items() if k != "params"} if ftd_res else None),
-            "distribution_days": _dd_for_llm(dd_res),
-            "history_recent_days": hist_rows,
-            "breadth_recent": ([{"date": d.date().isoformat(), "pct50": round(float(r.pct_above_50sma), 1), "pct20ema": round(float(r.pct_above_20ema), 1),
-                                 "pct200": round(float(r.pct_above_200sma), 1), "new_lows": int(r.new_52w_lows)} for d, r in breadth_df.tail(10).iterrows()]
-                               if len(breadth_df) else None),
-        }
+    # 第 7 段「資料品質備註」由程式產生（不經 LLM）。
+    _tdays = [d.date().isoformat() for f in ((R["qqq"].extra.get("frame") if R.get("qqq") is not None and R["qqq"].ok else None),
+                                              (R["ndx"].series if R["ndx"].ok else None)) if f is not None for d in f.index]
+    dq_md = data_quality_md(rows, _tdays)
+    snapshot = {
+        "generated_at": {"taiwan": now_tw.strftime("%Y-%m-%d %H:%M %Z"), "us_eastern": now_us.strftime("%Y-%m-%d %H:%M %Z")},
+        "latest_us_session_date": session_date,
+        **({"backfill": {"as_of_taiwan_date": run_date.isoformat(),
+                         "note": "這是補算報告：所有數據已回捲到該日收盤為止，請只用這些資料判讀，不要提及之後發生的事。"}}
+           if as_of else {}),
+        "metrics": m,
+        "indicator_status": [{"name": r["name"], "status": r["status"], "data_date": r["data_date"], "note": r["note"]} for r in rows if r["status"] != "pending"],
+        "rule_engine": {k: sc[k] for k in ("stage", "stage_text", "stage_reasons", "stage_checks", "n_pass", "n_auto", "quadrant", "scenarios", "danger")}
+        | {"conditions": [{"name": c["name"], "status": c["status"], "evidence": c["evidence"]} for c in sc["conditions"]]},
+        "follow_through_day": ({k: v for k, v in ftd_res.items() if k != "params"} if ftd_res else None),
+        "distribution_days": _dd_for_llm(dd_res),
+        "history_recent_days": hist_rows,
+        "breadth_recent": ([{"date": d.date().isoformat(), "pct50": round(float(r.pct_above_50sma), 1), "pct20ema": round(float(r.pct_above_20ema), 1),
+                             "pct200": round(float(r.pct_above_200sma), 1), "new_lows": int(r.new_52w_lows)} for d, r in breadth_df.tail(10).iterrows()]
+                           if len(breadth_df) else None),
+    }
+    # 第七章 1～6 段由程式依固定規則產生（scanner/readout.py）。LLM 預設不呼叫（config.json llm.enabled=false）；
+    # 開啟時只在第 6 段之後附加「補充：訊號分歧與需人工確認事項」。
+    if args.no_llm or not cfg["llm"].get("enabled", False):
+        llm_result = llm.program_only(snapshot, dq_md)
+    else:
         (DATA_DIR / "last_llm_input.json").write_text(json.dumps(snapshot, ensure_ascii=False, indent=1, default=str), encoding="utf-8")
-        llm_result = llm.analyze(snapshot, cfg["llm"])
-        log.info("LLM done: model=%s error=%s", llm_result.get("model"), llm_result.get("error"))
+        llm_result = llm.analyze(snapshot, cfg["llm"], data_quality=dq_md)
+        log.info("LLM done: model=%s ok=%s error=%s", llm_result.get("model"), llm_result.get("llm_ok"), llm_result.get("error"))
 
     # ------------------------------------------------------------------ JSON snapshot
     out_json = {
         "generated_tw": now_tw.isoformat(), "generated_us": now_us.isoformat(), "run_date_tw": run_date.isoformat(),
         "as_of": as_of.isoformat() if as_of else None,
         "session_date": session_date, "filename": fname, "metrics": m, "scoring": sc, "ftd": ftd_res, "distribution": dd_res, "rows": rows,
-        "breadth_meta": breadth_meta, "llm": llm_result, "duration_sec": round(time.time() - t0, 1),
+        "breadth_meta": breadth_meta, "llm": llm_result, "data_quality": dq_md, "duration_sec": round(time.time() - t0, 1),
     }
     tmp = DATA_DIR / f"{fname}.json.tmp"
     tmp.write_text(json.dumps(out_json, ensure_ascii=False, indent=1, default=str), encoding="utf-8")
@@ -528,7 +580,7 @@ def run(args) -> int:
     ctx = {"title": cfg["report"]["title"], "now_tw": now_tw, "now_us": now_us, "session_date": session_date, "filename": f"{fname}.pdf",
            "as_of": as_of.isoformat() if as_of else None,
            "scoring": sc, "rows": rows, "charts": chart_paths, "chart_days": cfg["report"]["chart_days"], "llm": llm_result,
-           "model_name": llm_result.get("model"), "history_rows": hist_rows, "ftd": ftd_res,
+           "model_name": llm_result.get("model"), "history_rows": hist_rows, "ftd": ftd_res, "data_quality": dq_md,
            "dd": dd_res, "dd_chart": dd_chart}
     build_pdf(pdf_tmp, ctx)
     os.replace(pdf_tmp, OUTPUT_DIR / f"{fname}.pdf")
@@ -555,7 +607,7 @@ def run(args) -> int:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--no-llm", action="store_true", help="skip the Ollama LLM call")
+    ap.add_argument("--no-llm", action="store_true", help="skip the LLM supplement even if llm.enabled is true")
     ap.add_argument("--no-breadth", action="store_true", help="skip 100-constituent breadth fetch (faster)")
     ap.add_argument("--no-email", action="store_true", help="do not email the PDF after it is built")
     ap.add_argument("--date", help="override Taiwan run date (YYYY-MM-DD) used for the file name")

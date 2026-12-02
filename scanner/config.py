@@ -20,6 +20,7 @@ load_dotenv(ROOT / ".env")
 
 _DEFAULTS = {
     "llm": {
+        "enabled": False,  # 報告第七章全由程式判讀；true 時 LLM 另寫一段補充（訊號分歧與需人工確認事項）
         "model": "gpt-oss:20b",
         "base_url": "http://localhost:11434",
         "temperature": 0.2,

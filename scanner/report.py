@@ -79,6 +79,7 @@ def _styles():
         "cell": ParagraphStyle("cell", fontSize=7.2, leading=9.2, fontName="Latin"),
         "cellb": ParagraphStyle("cellb", fontSize=7.2, leading=9.2, fontName="Latin-Bold"),
         "bullet": ParagraphStyle("bullet", fontSize=9, leading=13, leftIndent=10, bulletIndent=2, fontName="Latin"),
+        "bullet2": ParagraphStyle("bullet2", fontSize=9, leading=13, leftIndent=24, bulletIndent=16, fontName="Latin"),  # 巢狀條列（縮排 2 格以上）
         "box": ParagraphStyle("box", fontSize=9.5, leading=14, fontName="Latin"),
     }
 
@@ -107,7 +108,8 @@ def _md_to_flowables(md: str, st) -> List[Any]:
         elif line.startswith("### "):
             out.append(Paragraph(T(line[4:].strip(), bold=True), st["body"]))
         elif re.match(r"^\s*[-*•]\s+", line):
-            out.append(Paragraph(T(re.sub(r"^\s*[-*•]\s+", "", line)), st["bullet"], bulletText="•"))
+            nested = len(line) - len(line.lstrip(" ")) >= 2
+            out.append(Paragraph(T(re.sub(r"^\s*[-*•]\s+", "", line)), st["bullet2" if nested else "bullet"], bulletText="–" if nested else "•"))
         elif re.match(r"^\s*\d+[.)]\s+", line):
             m = re.match(r"^\s*(\d+)[.)]\s+(.*)", line)
             out.append(Paragraph(T(m.group(2)), st["bullet"], bulletText=f"{m.group(1)}."))
@@ -132,7 +134,7 @@ def build_pdf(path: Path, ctx: Dict[str, Any]) -> None:
     story.append(Paragraph(T(
         f"報告產生時間：台灣 {ctx['now_tw']:%Y-%m-%d %H:%M} (UTC+8)　｜　美東 {ctx['now_us']:%Y-%m-%d %H:%M} ({ctx['now_us']:%Z})"), st["sub"]))
     story.append(Paragraph(T(
-        f"對應美股交易日（Nasdaq-100 最後收盤日）：{ctx['session_date']}　｜　檔名：{ctx['filename']}　｜　LLM：{ctx.get('model_name') or '未使用'}"), st["sub"]))
+        f"對應美股交易日（Nasdaq-100 最後收盤日）：{ctx['session_date']}　｜　檔名：{ctx['filename']}"), st["sub"]))
     if ctx.get("as_of"):
         story.append(Paragraph(T(
             f"※ 補算報告：本報告重建 {ctx['as_of']} 20:30 台灣時間原應產出的報告，於 {ctx['now_tw']:%Y-%m-%d} 事後補跑；"
@@ -289,18 +291,23 @@ def build_pdf(path: Path, ctx: Dict[str, Any]) -> None:
     # ---- LLM analysis
     story.append(PageBreak())
     llm = ctx.get("llm") or {}
-    story.append(Paragraph(T(f"七、LLM 綜合判讀（模型：{llm.get('model') or ctx.get('model_name') or '—'}）"), st["h1"]))
+    story.append(Paragraph(T("七、綜合判讀（程式依固定規則產生" + (f"；補充段 LLM：{llm.get('model')}" if llm.get("llm_ok") is not None else "") + "）"), st["h1"]))
     if llm.get("text"):
         story.extend(_md_to_flowables(llm["text"], st))
         u = llm.get("usage") or {}
         if u:
             story.append(Spacer(1, 4))
             story.append(Paragraph(T(f"tokens：輸入 {u.get('prompt_tokens','—')}、輸出 {u.get('completion_tokens','—')}"), st["small"]))
+        if llm.get("llm_ok") is False:  # 只有開啟 LLM 且失敗時才出現；程式判讀照常顯示
+            story.append(Paragraph(T(f"LLM 補充段未產生，原因：{llm.get('error') or '未知原因'}。第 1～6 段為程式判讀，不受影響。"), st["small"]))
     else:
         skipped = "--no-llm" in str(llm.get("error") or "")
         story.append(Paragraph(T("本次未呼叫 LLM（--no-llm）。" if skipped else "LLM啟用失敗"), st["h2"] if not skipped else st["body"]))
         if not skipped:
             story.append(Paragraph(T(f"原因：{llm.get('error') or '未知原因'}。以上程式判定結果不受影響。"), st["small"]))
+        if ctx.get("data_quality"):  # 資料品質備註由程式產生，LLM 失敗或略過時仍顯示
+            story.append(Paragraph(T("資料品質備註（程式自動產生）"), st["h2"]))
+            story.extend(_md_to_flowables(ctx["data_quality"], st))
 
     # ---- history table
     hist = ctx.get("history_rows") or []

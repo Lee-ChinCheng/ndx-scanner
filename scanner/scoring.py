@@ -3,6 +3,9 @@
 and the 'danger combination' warning. Works on the flat metrics dict built in main.py."""
 from typing import Any, Dict, List, Optional
 
+# HY OAS 一年百分位達此值視為「高位區」：條件 4 的證據文字與報告的危險訊號段會另外標示（不影響勾選）。
+HY_OAS_HIGH_PCTILE = 90
+
 
 def _f(m: Dict[str, Any], k: str) -> Optional[float]:
     v = m.get(k)
@@ -50,9 +53,18 @@ def evaluate(m: Dict[str, Any]) -> Dict[str, Any]:
     # 4 HY OAS converging
     oas, oas5 = _f(m, "hy_oas"), _f(m, "hy_oas_chg5")
     if oas is not None and oas5 is not None:
+        # 勾選只看方向（5 日變化），但「方向收斂」不等於「水位正常」：另外標示一年百分位，
+        # 水位在高位區時，證據文字會明講「收斂只代表方向」。不改變勾選結果，所以不影響階段判定。
+        oas_pct = _f(m, "hy_oas_pctile_1y")
+        level = ""
+        if oas_pct is not None:
+            level = f"；一年百分位 {_fmt(oas_pct, 0)}"
+            if oas_pct >= HY_OAS_HIGH_PCTILE:
+                level += "（高位區：收斂只代表方向改善，利差水位仍偏高）" if oas5 <= 0 else "（高位區：利差仍在擴大，水位已偏高）"
         add("HY OAS 信用利差收斂", "信用市場", oas5 <= 0,
-            f"HY OAS {_fmt(oas)}%，5 日變化 {_fmt(oas5)} pp，20 日變化 {_fmt(_f(m,'hy_oas_chg20'))} pp",
-            "5 日變化小於等於 0")
+            f"HY OAS {_fmt(oas)}%，5 日變化 {_fmt(oas5)} pp，20 日變化 {_fmt(_f(m,'hy_oas_chg20'))} pp{level}",
+            "5 日變化小於等於 0（方向判斷；水位另以一年百分位標示，不影響勾選）")
+        conds[-1]["level_high"] = bool(oas_pct is not None and oas_pct >= HY_OAS_HIGH_PCTILE)
     else:
         js, js5 = _f(m, "junk_spread"), _f(m, "junk_spread_chg5")
         ok = None if js is None or js5 is None else (js5 <= 0)
@@ -95,7 +107,7 @@ def evaluate(m: Dict[str, Any]) -> Dict[str, Any]:
 
     # 10 fundamentals: manual
     add("企業盈利預估未持續惡化", "基本面", None,
-        "無免費即時資料源，由 LLM 定性提醒並請人工確認財報季盈利修正方向", "人工判定")
+        "無免費即時資料源，需人工確認財報季盈利修正方向", "人工判定")
 
     n_pass = sum(1 for c in conds if c["status"] == "pass")
     n_auto = sum(1 for c in conds if c["status"] in ("pass", "fail"))

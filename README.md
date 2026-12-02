@@ -8,7 +8,7 @@ gpt-oss:20b 撰寫判讀，最後輸出 PDF 到 `output/nasdaq_<日>.pdf`（台�
 
 ```bash
 .venv/bin/python main.py                 # 完整執行（約 3～5 分鐘）
-.venv/bin/python main.py --no-llm        # 不呼叫 LLM
+.venv/bin/python main.py --no-llm        # llm.enabled=true 時，單次略過 LLM 補充段
 .venv/bin/python main.py --no-breadth    # 略過 100 檔成分股廣度計算（快很多）
 .venv/bin/python main.py --date 2026-11-08   # 指定檔名用的台灣日期
 .venv/bin/python main.py --as-of 2026-11-23  # 補算停擺那天的報告（預設不寄信）
@@ -47,7 +47,9 @@ MAILTO=""
 - `.env`：`FRED_API_KEY`。LLM 改走本機 Ollama，不再需要任何 API key。
 - **LLM 來源**：預設直接使用本機 Ollama `gpt-oss:20b`，不會嘗試 llama-server。`config.json` 的 `llm.primary`（llama.cpp `llama-server`，`http://localhost:8082`）預設為 `enabled=false`；若設為 `true`，會先試它，失敗時自動退回 Ollama。目前停用的原因：該伺服器每個 slot 只有 8192 token context，放不下約 17k token 的快照。
 - `config.json` 的 `llm` 區塊（以下為 Ollama 備用設定）：`model` 預設 `gpt-oss:20b`、`base_url` 預設 `http://localhost:11434`（Ollama）；`num_ctx` 須夠大（預設 32768），否則 Ollama 預設的 4096 會把約 30 KB 的指標快照截斷；`reasoning_effort` 設 `low` 以節省推理 token；`report.chart_days` 趨勢圖天數。
-- **LLM 失敗處理**：Ollama 未啟動、模型不存在、逾時或回應過短（會重試 1 次）時，報告第六章的結論直接寫「LLM啟用失敗」並附原因；其餘章節與寄信不受影響。
+- **報告第七章（綜合判讀）全部由程式產生**：`scanner/readout.py` 依固定規則寫出第 1～6 段（一句話結論、現況摘要、階段判斷、跨資產情境、危險訊號、觀察清單），不經 LLM。現況摘要只整理數字與變化（含近期軌跡）；觀察清單的門檻全部取自 `scoring.py`／`ftd.py`／`distribution.py` 自己的判定規則。第 7 段資料品質備註與第 8 段免責聲明也由程式附加。
+- **LLM（預設關閉）**：`config.json` 的 `llm.enabled` 預設 `false`，不呼叫任何模型。設為 `true` 時，LLM 只在第 6 段之後附加一段「補充：訊號分歧與需人工確認事項」（約 300–500 字，看得到程式已寫好的各段，不得重複或推翻）；失敗時只有這段顯示「LLM啟用失敗」並附原因，其餘不受影響。`--no-llm` 可在開啟時單次略過。2026-12 的測試中 gpt-oss:20b 寫這段常出現編造的趨勢與方向錯誤，因此預設關閉。
+- **HY OAS 條件 4**：勾選仍只看 5 日變化 ≤ 0（方向），但證據文字會標示一年百分位；達 90 以上時註明「水位仍偏高」，危險訊號段也會列出。這不影響階段判定。
 - `config.json` 的 `ftd` 區塊：Follow-Through Day 偵測參數（修正門檻、FTD 窗口天數、最低漲幅等）；`ftd.enabled` 設 `false` 可關閉。
 
 ## 輸出
@@ -55,10 +57,10 @@ MAILTO=""
 - **`output/nasdaq_<日>.pdf`**：報告，內容包含
   - 總覽、三階段路線圖、Follow-Through Day、Distribution Days、10 條件表
   - 指標總表（含來源與更新時間）、趨勢圖
-  - LLM 判讀、歷史軌跡、來源明細
+  - 綜合判讀（程式判讀）、歷史軌跡、來源明細
 - **`data/nasdaq_<日>.json`**：同一份資料的機器可讀快照
 - **`data/history.csv`**：每日一列的指標歷史，供趨勢判讀與日後回測
-- **`data/last_llm_input.json`**：最近一次送給 LLM 的完整輸入
+- **`data/last_llm_input.json`**：最近一次送給 LLM 的完整輸入（僅在 `llm.enabled=true` 時寫入）
 - **`data/cache/`**：Put/Call 逐日快取、AAII 調查快取、成分股名單快取、圖檔（含 `dd_chart.png` 賣壓日圖）
 - **`logs/`**：`scanner.log`（程式）與 `cron.log`（排程輸出）
 
@@ -142,19 +144,15 @@ VOLQ 已移除：公開來源自 2023-10 起全部停更，Nasdaq-100 恐慌面�
 
 ### 未抓取：NAAIM 經理人持倉指數
 
-本專案**目前沒有抓取** [NAAIM Exposure Index](https://naaim.org/programs/naaim-exposure-index/)，原因如下（2026-12-01 查詢，政策可能變動）：
+本專案**目前沒有抓取** [NAAIM Exposure Index](https://naaim.org/programs/naaim-exposure-index/)，原因如下（政策可能變動）：
 
 - **即時資料需付費**：官方自 2026-08-01 起改為訂閱制；符合資格的 NAAIM 會員仍可免費使用。
 - **免費資料太舊**：官方頁面註明資料延遲三個月，無法用來判斷目前是否築底。
-- **使用授權有限制**：官方頁面表示資料供追蹤使用（"for use in tracking only"），商業用途需取得明確許可。指數頁與 [FAQ](https://naaim.org/programs/naaim-exposure-index/faqs/) 未說明是否允許自動抓取，未說明不代表允許。
+- **使用授權有限制**：官方頁面表示資料供追蹤使用（"for use in tracking only"），商業用途需取得明確許可。
 
 報告的「指標總表」最後一列保留了 NAAIM 的佔位列：來源更新寫「無免費公開來源」、數值寫 `none`、狀態為「未接入」。
 這一列由 `main.py` 的 `_naaim_placeholder_row()` 產生，狀態用 `pending`，所以不會算成抓取失敗，也不會送給 LLM。
 待訂閱並取得 API 後，在 `scanner/fetchers.py` 新增轉接器、改用 `make_row()` 產生這一列，並移除佔位函式。
-
-日後若要加入，請先向 NAAIM（`naaim@naaim.org`）確認訂閱方案是否包含 API、是否允許自動抓取，
-以及能否放進寄給收件人的 PDF 報告。報告中的 AAII、CNN Fear & Greed、Put/Call 也是情緒面指標，
-但衡量對象不同，不能完全取代經理人持倉。
 
 ## Follow-Through Day（FTD）
 
