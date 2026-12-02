@@ -161,3 +161,40 @@ def render_all(series: Dict[str, pd.Series], breadth: Optional[pd.DataFrame], da
     except Exception as e:  # noqa: BLE001
         log.exception("chart rendering error: %s", e)
     return out
+
+
+def render_dd(df: pd.DataFrame, dd: dict, path: Path, days: int = 60) -> Optional[Path]:
+    """Distribution Days 專用圖：上為 QQQ 收盤價（紅色倒三角＝仍有效的賣壓日、灰色空心＝已失效或過期），
+    下為成交量（賣壓日的量柱標紅）。回傳圖檔路徑；資料不足時回傳 None。"""
+    try:
+        if df is None or len(df) < 30 or not dd or dd.get("risk") == "NO_DATA":
+            return None
+        _setup_fonts()
+        d = df.sort_index().tail(days)
+        status = {pd.Timestamp(r["date"]): r["status"] for r in dd.get("chart_records", [])}
+        fig, (ax, bx) = plt.subplots(2, 1, figsize=(9.2, 3.9), sharex=True, gridspec_kw={"height_ratios": [3, 1.6], "hspace": 0.08})
+        ax.plot(d.index, d["close"], color=BLUE, lw=1.4, label="QQQ 收盤")
+        act = [t for t in d.index if status.get(t) == "active"]
+        end = [t for t in d.index if status.get(t) == "ended"]
+        if end:
+            ax.scatter(end, d.loc[end, "close"], marker="v", s=38, facecolors="none", edgecolors=GREY, lw=1.0, zorder=3, label="已失效／過期的賣壓日")
+        if act:
+            ax.scatter(act, d.loc[act, "close"], marker="v", s=46, color=RED, zorder=4, label="仍有效的賣壓日")
+        ax.legend(fontsize=7, frameon=False, loc="upper left")
+        _style(ax, "QQQ 價格與賣壓日（Distribution Days）")
+        cols = [RED if status.get(t) == "active" else (GREY if t in end else "#b9c6dc") for t in d.index]
+        bx.bar(d.index, d["volume"] / 1e6, color=cols, width=0.8)
+        bx.set_ylabel("成交量（百萬股）", fontsize=7)
+        bx.tick_params(labelsize=7)
+        bx.grid(True, axis="y", alpha=0.25)
+        for sp in ("top", "right"):
+            bx.spines[sp].set_visible(False)
+        bx.xaxis.set_major_locator(matplotlib.dates.AutoDateLocator(minticks=4, maxticks=8))
+        bx.xaxis.set_major_formatter(matplotlib.dates.DateFormatter("%m/%d"))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(path, dpi=160, bbox_inches="tight")
+        plt.close(fig)
+        return path
+    except Exception as e:  # noqa: BLE001
+        log.exception("distribution chart failed: %s", e)
+        return None

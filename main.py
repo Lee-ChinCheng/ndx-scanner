@@ -17,7 +17,7 @@ from typing import Any, Dict, List, Optional
 
 import pandas as pd
 
-from scanner import charts, fetchers, ftd, history, indicators as ind, llm, notifier, scoring
+from scanner import charts, distribution, fetchers, ftd, history, indicators as ind, llm, notifier, scoring
 from scanner.config import (CHART_DIR, DATA_DIR, LOG_DIR, OUTPUT_DIR, TZ_TW, TZ_US, ensure_dirs, load_config)
 from scanner.report import build_pdf
 
@@ -115,6 +115,41 @@ def truncate_as_of(R: Dict[str, fetchers.Fetched], breadth_df: pd.DataFrame, as_
     return _cut(breadth_df, ts) if len(breadth_df) else breadth_df
 
 
+def _dd_line(dd: Optional[Dict[str, Any]]) -> str:
+    if not dd or dd.get("state") == "NO_DATA":
+        return "無資料" if dd else "未啟用"
+    p = dd["primary"]
+    return f"{dd['state_label']}（d25={p['d25']}、d15={p['d15']}、d5={p['d5']}）"
+
+
+def _dd_for_llm(dd: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """送給 LLM 的精簡版：計數、風險等級、有效賣壓日清單與近日變化，不含圖表用的明細。"""
+    if not dd:
+        return None
+    if dd.get("state") == "NO_DATA":
+        return {"state": "NO_DATA", "error": dd.get("error")}
+    keep = ("symbol", "risk", "risk_label", "d5", "d15", "d25", "d25_5ago", "last_date", "below_ma", "ema21", "sma50")
+    pr = dd["primary"]
+    return {"rule": dd["rule_text"], "cross_read": dd.get("cross_read"),
+            "qqq": {**{k: pr.get(k) for k in keep},
+                    "active": [{k: a[k] for k in ("date", "chg_pct", "vol_vs_ref_pct", "age", "drops_in", "invalidation_level", "post_high")} for a in pr["active"]],
+                    "recently_ended": pr["ended"], "trail": [{k: t[k] for k in ("date", "d5", "d15", "d25", "risk")} for t in pr["trail"]]},
+            "spy": {k: dd["reference"].get(k) for k in keep}}
+
+
+def _naaim_placeholder_row() -> Dict[str, Any]:
+    """NAAIM 經理人持倉指數的佔位列：官方已改為訂閱制，免費資料延遲三個月，目前不抓取（原因見 README）。
+    之後訂閱並取得 API 後，改成由 fetchers 抓取並用 make_row 產生，本函式即可移除。
+    狀態用 "pending"（未接入），不是 failed，所以不會列入「抓取失敗」，也不會送給 LLM。"""
+    return {
+        "key": "naaim", "group": "情緒調查", "name": "NAAIM 經理人持倉指數 (Exposure Index)",
+        "value": None, "prev": None, "value_str": "none", "prev_str": "none", "change_str": "none",
+        "data_date": "—", "source_name": "NAAIM", "source_url": "https://naaim.org/programs/naaim-exposure-index/",
+        "last_modified": None, "last_modified_str": "無免費公開來源", "fetched_at": None, "fetched_at_str": "—",
+        "status": "pending", "note": "官方自 2026-08-01 起改為訂閱制，免費資料延遲三個月；待訂閱並取得 API 後接入",
+    }
+
+
 def make_row(rec: fetchers.Fetched, value: Optional[float] = None, prev: Optional[float] = None, nd: int = 2,
              unit: str = "", change_pct: bool = False, name: Optional[str] = None, group: Optional[str] = None,
              note: Optional[str] = None, status: Optional[str] = None) -> Dict[str, Any]:
@@ -190,9 +225,12 @@ def run(args) -> int:
                                       proxy={"symbol": "UUP", "assetclass": "etf", "label": "UUP (Invesco DB US Dollar Bullish)"})
     R["aaii"] = fetchers.aaii_sentiment_any()
     # Follow-Through Day 偵測用的日線：NDX 開高低收 + QQQ 成交量（NDX 指數沒有成交量），SPY 作雙指數確認。
+    # Distribution Days 沿用同一份 QQQ／SPY 日線（價量都用 ETF 自己的資料）。
     ftd_on = cfg.get("ftd", {}).get("enabled", True)
+    dd_on = cfg.get("distribution", {}).get("enabled", True)
     if ftd_on:
         R["ndx_ohlc"] = fetchers.nasdaq_ohlcv("ndx_ohlc", "NDX", "Nasdaq-100 日線（開高低收）", "FTD 訊號", assetclass="index")
+    if ftd_on or dd_on:
         R["qqq"] = fetchers.nasdaq_ohlcv("qqq", "QQQ", "QQQ 成交量（NDX 量能代理）", "FTD 訊號", assetclass="etf")
         R["spy"] = fetchers.nasdaq_ohlcv("spy", "SPY", "SPY (S&P 500 ETF，雙指數確認)", "FTD 訊號", assetclass="etf")
     R["fng"] = fetchers.cnn_fear_greed()
@@ -337,6 +375,26 @@ def run(args) -> int:
             log.exception("FTD failed: %s", e)
             ftd_res = {"state": "NO_DATA", "state_label": "無資料", "error": f"FTD 計算錯誤：{str(e)[:120]}"}
 
+    # ------------------------------------------------------------------ Distribution Days（獨立於階段判定，不影響 10 項條件、不計分）
+    dd_res: Optional[Dict[str, Any]] = None
+    dd_qqq_df = None
+    if dd_on:
+        try:
+            if R["qqq"].ok:
+                # 與報告標頭的「對應美股交易日」對齊：ETF 日線若已多出較新的一天（指數資料尚未更新），截到該日為止。
+                sess_ts = pd.Timestamp(session_date) if R["ndx"].ok else None
+                _upto = (lambda f: f) if sess_ts is None else (lambda f: f[f.index <= sess_ts])
+                dd_qqq_df = _upto(R["qqq"].extra["frame"])
+                dd_res = distribution.evaluate(dd_qqq_df, _upto(R["spy"].extra["frame"]) if R["spy"].ok else None, sc["stage"],
+                                               {k: v for k, v in cfg.get("distribution", {}).items() if k != "enabled"})
+                m.update(dd_d25=dd_res["primary"].get("d25"), dd_risk=dd_res["state"])
+            else:
+                dd_res = {"state": "NO_DATA", "state_label": "無資料", "error": "QQQ 日線抓取失敗，本次無法計算賣壓日"}
+                m["dd_risk"] = "NO_DATA"
+        except Exception as e:  # noqa: BLE001
+            log.exception("distribution days failed: %s", e)
+            dd_res = {"state": "NO_DATA", "state_label": "無資料", "error": f"賣壓日計算錯誤：{str(e)[:120]}"}
+
     # ------------------------------------------------------------------ indicator rows for the table
     rows: List[Dict[str, Any]] = []
     rows.append(make_row(R["ndx"], nd=0, change_pct=True, note=(f"RSI14 {_fmt(m.get('ndx_rsi14'),1)}；50DMA {_fmt(m.get('ndx_sma50'),0)}；200DMA {_fmt(m.get('ndx_sma200'),0)}（距 200DMA {_fmt(m.get('ndx_dist200_pct'),1,'%')}）；20 日最低收盤 {_fmt(m.get('ndx_low20'),0)}（{m.get('ndx_low20_date','—')}）" if R["ndx"].ok else None)))
@@ -399,9 +457,11 @@ def run(args) -> int:
         else:
             rows.append(make_row(qv))
         rows.append(make_row(R["spy"], nd=2, change_pct=True, note=("僅用於 FTD 雙指數確認；ETF 價格在除息日會有小幅缺口" if R["spy"].ok else None)))
+    rows.append(_naaim_placeholder_row())  # 永遠放在指標總表最後一列
 
     # ------------------------------------------------------------------ charts
     chart_paths: List[Any] = []
+    dd_chart = None
     try:
         for p in CHART_DIR.glob("*.png"):
             p.unlink()
@@ -414,6 +474,8 @@ def run(args) -> int:
         if len(ndx) > 200:
             series["ndx_sma50"], series["ndx_sma200"] = ind.sma(ndx, 50), ind.sma(ndx, 200)
         chart_paths = charts.render_all(series, breadth_df if len(breadth_df) else None, days=cfg["report"]["chart_days"])
+        if dd_res and dd_qqq_df is not None:  # 賣壓日圖放在 data/cache（不進趨勢圖格線）
+            dd_chart = charts.render_dd(dd_qqq_df, dd_res.get("primary"), CHART_DIR.parent / "dd_chart.png")
     except Exception as e:  # noqa: BLE001
         log.exception("charts failed: %s", e)
 
@@ -436,10 +498,11 @@ def run(args) -> int:
                              "note": "這是補算報告：所有數據已回捲到該日收盤為止，請只用這些資料判讀，不要提及之後發生的事。"}}
                if as_of else {}),
             "metrics": m,
-            "indicator_status": [{"name": r["name"], "status": r["status"], "data_date": r["data_date"], "note": r["note"]} for r in rows],
+            "indicator_status": [{"name": r["name"], "status": r["status"], "data_date": r["data_date"], "note": r["note"]} for r in rows if r["status"] != "pending"],
             "rule_engine": {k: sc[k] for k in ("stage", "stage_text", "stage_reasons", "stage_checks", "n_pass", "n_auto", "quadrant", "scenarios", "danger")}
             | {"conditions": [{"name": c["name"], "status": c["status"], "evidence": c["evidence"]} for c in sc["conditions"]]},
             "follow_through_day": ({k: v for k, v in ftd_res.items() if k != "params"} if ftd_res else None),
+            "distribution_days": _dd_for_llm(dd_res),
             "history_recent_days": hist_rows,
             "breadth_recent": ([{"date": d.date().isoformat(), "pct50": round(float(r.pct_above_50sma), 1), "pct20ema": round(float(r.pct_above_20ema), 1),
                                  "pct200": round(float(r.pct_above_200sma), 1), "new_lows": int(r.new_52w_lows)} for d, r in breadth_df.tail(10).iterrows()]
@@ -453,7 +516,7 @@ def run(args) -> int:
     out_json = {
         "generated_tw": now_tw.isoformat(), "generated_us": now_us.isoformat(), "run_date_tw": run_date.isoformat(),
         "as_of": as_of.isoformat() if as_of else None,
-        "session_date": session_date, "filename": fname, "metrics": m, "scoring": sc, "ftd": ftd_res, "rows": rows,
+        "session_date": session_date, "filename": fname, "metrics": m, "scoring": sc, "ftd": ftd_res, "distribution": dd_res, "rows": rows,
         "breadth_meta": breadth_meta, "llm": llm_result, "duration_sec": round(time.time() - t0, 1),
     }
     tmp = DATA_DIR / f"{fname}.json.tmp"
@@ -465,7 +528,8 @@ def run(args) -> int:
     ctx = {"title": cfg["report"]["title"], "now_tw": now_tw, "now_us": now_us, "session_date": session_date, "filename": f"{fname}.pdf",
            "as_of": as_of.isoformat() if as_of else None,
            "scoring": sc, "rows": rows, "charts": chart_paths, "chart_days": cfg["report"]["chart_days"], "llm": llm_result,
-           "model_name": llm_result.get("model"), "history_rows": hist_rows, "ftd": ftd_res}
+           "model_name": llm_result.get("model"), "history_rows": hist_rows, "ftd": ftd_res,
+           "dd": dd_res, "dd_chart": dd_chart}
     build_pdf(pdf_tmp, ctx)
     os.replace(pdf_tmp, OUTPUT_DIR / f"{fname}.pdf")
     failed = [r["name"] for r in rows if r["status"] == "failed"]
@@ -482,6 +546,7 @@ def run(args) -> int:
                 f"產出時間：{now_tw:%Y-%m-%d %H:%M} 台灣 / {now_us:%Y-%m-%d %H:%M %Z} 美東\n"
                 f"資料交易日：{session_date}\n"
                 f"階段判定：{sc['stage']}；條件通過 {sc['n_pass']}/{sc['n_auto']}\n"
+                f"賣壓日（QQQ）：{_dd_line(dd_res)}\n"
                 f"抓取失敗：{', '.join(failed) if failed else '無'}\n\n"
                 f"完整報告見附件 {fname}.pdf\n")
         notifier.send_report(OUTPUT_DIR / f"{fname}.pdf", subject, body, ncfg)  # failure is logged, not fatal

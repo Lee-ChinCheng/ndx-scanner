@@ -58,6 +58,10 @@ _DEFAULTS = {
         "timeout_sec": 60,
         "retries": 3,
     },
+    # Distribution Days 參數（未列出的沿用 scanner/distribution.py 的 DEFAULTS）
+    "distribution": {
+        "enabled": True,
+    },
     # Follow-Through Day 偵測參數（未列出的沿用 scanner/ftd.py 的 DEFAULTS）
     "ftd": {
         "enabled": True,

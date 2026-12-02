@@ -28,6 +28,13 @@
     "http_timeout_sec": 30
   },
   "history_days_for_llm": 15,
+  "distribution": {
+    "enabled": true,
+    "drop_pct": 0.2,
+    "expire_sessions": 25,
+    "invalidation_gain_pct": 5.0,
+    "invalidation_price": "high"
+  },
   "ftd": {
     "enabled": true,
     "min_correction_pct": 3.0,

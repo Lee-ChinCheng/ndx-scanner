@@ -18,6 +18,7 @@ from reportlab.platypus import (CondPageBreak, Image, KeepTogether, PageBreak, P
                                 TableStyle)
 
 from .config import TZ_TW, TZ_US
+from .llm import DISCLAIMER
 
 log = logging.getLogger(__name__)
 
@@ -88,8 +89,8 @@ def _fmt_dt(dt: Optional[datetime]) -> str:
     return f"{dt.astimezone(TZ_TW):%m/%d %H:%M} 台北 / {dt.astimezone(TZ_US):%m/%d %H:%M} 美東"
 
 
-STATUS_LABEL = {"ok": "正常", "stale": "可疑/停更", "failed": "失敗", "fallback": "備援源"}
-STATUS_COLOR = {"ok": "#2e8b57", "stale": "#d9822b", "failed": "#c0392b", "fallback": "#8a6d1f"}
+STATUS_LABEL = {"ok": "正常", "stale": "可疑/停更", "failed": "失敗", "fallback": "備援源", "pending": "未接入"}
+STATUS_COLOR = {"ok": "#2e8b57", "stale": "#d9822b", "failed": "#c0392b", "fallback": "#8a6d1f", "pending": "#8a8f98"}
 
 
 def _md_to_flowables(md: str, st) -> List[Any]:
@@ -223,8 +224,11 @@ def build_pdf(path: Path, ctx: Dict[str, Any]) -> None:
     # ---- Follow-Through Day（獨立訊號，不影響階段判定與 10 項條件）
     story.extend(_ftd_section(ctx.get("ftd"), sc["stage"], st, W))
 
+    # ---- Distribution Days（獨立訊號，不影響階段判定與 10 項條件、不計分）
+    story.extend(_dd_section(ctx.get("dd"), ctx.get("dd_chart"), st, W))
+
     # ---- 10 conditions
-    story.append(Paragraph(T("三、科技股築底條件追蹤表（程式自動判定）"), st["h1"]))
+    story.append(Paragraph(T("四、科技股築底條件追蹤表（程式自動判定）"), st["h1"]))
     head = [Paragraph(T(h, bold=True), st["cell"]) for h in ("#", "條件", "分類", "狀態", "今日依據", "判定規則")]
     rows = [head]
     for i, c in enumerate(sc["conditions"], 1):
@@ -238,7 +242,7 @@ def build_pdf(path: Path, ctx: Dict[str, Any]) -> None:
     story.append(t)
 
     # ---- indicator table
-    story.append(Paragraph(T("四、指標總表（數值、來源、資料更新時間）"), st["h1"]))
+    story.append(Paragraph(T("五、指標總表（數值、來源、資料更新時間）"), st["h1"]))
     story.append(Paragraph(T("「來源更新」為資料源回報的 HTTP Last-Modified；來源未提供時，改列資料源最後一筆觀測日。"), st["small"]))
     head = [Paragraph(T(h, bold=True), st["cell"]) for h in ("分類", "指標", "數值", "前值", "變化", "來源", "來源更新", "狀態")]
     rows = [head]
@@ -266,7 +270,7 @@ def build_pdf(path: Path, ctx: Dict[str, Any]) -> None:
     # ---- charts
     if ctx.get("charts"):
         story.append(CondPageBreak(75 * mm))  # 避免標題落在頁尾、圖表卻在下一頁
-        story.append(Paragraph(T("五、趨勢圖（近 %d 個交易日）" % ctx.get("chart_days", 120)), st["h1"]))
+        story.append(Paragraph(T("六、趨勢圖（近 %d 個交易日）" % ctx.get("chart_days", 120)), st["h1"]))
         imgs = []
         for p in ctx["charts"]:
             img = Image(str(p))
@@ -285,7 +289,7 @@ def build_pdf(path: Path, ctx: Dict[str, Any]) -> None:
     # ---- LLM analysis
     story.append(PageBreak())
     llm = ctx.get("llm") or {}
-    story.append(Paragraph(T(f"六、LLM 綜合判讀（模型：{llm.get('model') or ctx.get('model_name') or '—'}）"), st["h1"]))
+    story.append(Paragraph(T(f"七、LLM 綜合判讀（模型：{llm.get('model') or ctx.get('model_name') or '—'}）"), st["h1"]))
     if llm.get("text"):
         story.extend(_md_to_flowables(llm["text"], st))
         u = llm.get("usage") or {}
@@ -301,7 +305,7 @@ def build_pdf(path: Path, ctx: Dict[str, Any]) -> None:
     # ---- history table
     hist = ctx.get("history_rows") or []
     if hist:
-        story.append(Paragraph(T("七、近日歷史軌跡（每日一列，取自 data/history.csv）"), st["h1"]))
+        story.append(Paragraph(T("八、近日歷史軌跡（每日一列，取自 data/history.csv）"), st["h1"]))
         cols = [("session_date", "美東交易日"), ("ndx_close", "NDX"), ("ndx_rsi14", "RSI"), ("vxn", "VXN"),
                 ("breadth_pct50", "%>50DMA"), ("pcr_equity", "PCR"), ("hy_oas", "HY OAS"), ("real10", "10Y實質"),
                 ("dxy", "DXY"), ("gold", "黃金"), ("brent", "Brent"), ("fng_score", "F&G"), ("stage", "階段"), ("n_pass", "條件"), ("ftd_state", "FTD")]
@@ -315,7 +319,7 @@ def build_pdf(path: Path, ctx: Dict[str, Any]) -> None:
         story.append(t)
 
     # ---- appendix: sources
-    story.append(Paragraph(T("八、資料來源明細與失敗清單"), st["h1"]))
+    story.append(Paragraph(T("九、資料來源明細與失敗清單"), st["h1"]))
     head = [Paragraph(T(h, bold=True), st["cell"]) for h in ("指標", "完整網址", "狀態 / 備註")]
     rows = [head]
     for r in ctx["rows"]:
@@ -326,7 +330,7 @@ def build_pdf(path: Path, ctx: Dict[str, Any]) -> None:
     t.setStyle(_grid())
     story.append(t)
     story.append(Spacer(1, 6))
-    story.append(Paragraph(T("免責聲明：本報告由程式自動抓取公開資料並以規則與大型語言模型產生，僅供個人研究與觀察條件整理之用，不構成任何投資建議；資料可能有延遲、缺漏或錯誤，請自行核實。"), st["small"]))
+    story.append(Paragraph(T("免責聲明：" + DISCLAIMER), st["small"]))
 
     doc.build(story)
 
@@ -445,6 +449,109 @@ def _ftd_section(fd: Optional[Dict[str, Any]], stage: str, st, W) -> list:
         "SPY 是否同步確認、FTD 後 5 日有無賣壓日。規則依 tradermonty/claude-trading-skills 的 ftd-detector 方法文件重新實作，"
         "不含原方法的建議持股水位。"), st["small"]))
     return out
+
+
+def _dd_section(dd: Optional[Dict[str, Any]], chart: Optional[Any], st, W) -> list:
+    """三、Distribution Days：賣壓累積的獨立監控，定位在三階段與 FTD 之外的第三個觀察面向。"""
+    out: list = [CondPageBreak(95 * mm), Paragraph(T("三、Distribution Days（賣壓日）累積監控"), st["h1"])]
+    if not dd:
+        return out + [Paragraph(T("本次未啟用賣壓日監控（config.json 的 distribution.enabled 為 false）。"), st["body"])]
+    out.append(Paragraph(T(
+        "賣壓日（Distribution Day）是 IBD 用來觀察「大資金是否在出貨」的指標：單日收盤下跌 0.2% 以上，且成交量高於前一個交易日。"
+        "它能回答 FTD 回答不了的問題：賣壓還在累積，還是已經消退。賣壓日自出現起算 25 個交易日內有效，期間盤中漲幅達 5% 即失效；"
+        "近期有效的數量越多，風險等級越高。它獨立於上方的三階段與 FTD，不計入 10 項條件，也不計分。"), st["body"]))
+    out.append(Spacer(1, 3))
+    if dd.get("error") or dd.get("state") == "NO_DATA":
+        return out + [Paragraph(f'<font color="#c0392b">{T(dd.get("error") or "無資料")}</font>', st["body"])]
+    pr, ref = dd["primary"], dd["reference"]
+    risk_col = {"NORMAL": "#2e8b57", "CAUTION": "#2457a6", "HIGH": "#d9822b", "SEVERE": "#c0392b"}
+
+    def _lab(x) -> str:
+        return f'<font color="{risk_col.get(x["risk"], "#555555")}">{T(x["risk_label"], bold=True)}</font>'
+
+    def _cnt(x) -> str:
+        return T(f"d25 = {x['d25']}　d15 = {x['d15']}　d5 = {x['d5']}")
+
+    kv = [("QQQ 風險等級", _lab(pr) + "　" + _cnt(pr) + T(f"（資料至 {pr['last_date']}）"))]
+    if ref.get("risk") != "NO_DATA":
+        kv.append(("SPY 對照", _lab(ref) + "　" + _cnt(ref)))
+    else:
+        kv.append(("SPY 對照", T("無資料")))
+    if pr.get("ema21") is not None and pr.get("sma50") is not None:
+        pos = "已跌破其中至少一條" if pr["below_ma"] else "站在兩條均線之上"
+        kv.append(("均線過濾", T(f"QQQ 收盤 {pr['last_close']:,.2f}；21EMA {pr['ema21']:,.2f}；50SMA {pr['sma50']:,.2f}（{pos}）")))
+    if pr.get("d25_5ago") is not None:
+        d0, d5_ = pr["d25"], pr["d25_5ago"]
+        trend = "增加" if d0 > d5_ else ("減少" if d0 < d5_ else "持平")
+        kv.append(("計數趨勢", T(f"d25：5 個交易日前 {d5_} → 今日 {d0}（{trend}）")))
+    kv.append(("與三階段對照", T(dd.get("cross_read", ""))))
+    kv.append(("等級門檻", T(dd.get("rule_text", ""))))
+    t = Table([[Paragraph(T(k, bold=True), st["cell"]), Paragraph(v, st["cell"])] for k, v in kv], colWidths=[30 * mm, W - 30 * mm])
+    t.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (0, -1), colors.HexColor("#f3f6fb")),
+        ("BOX", (0, 0), (-1, -1), 0.5, colors.HexColor("#b7c3d9")),
+        ("INNERGRID", (0, 0), (-1, -1), 0.25, colors.HexColor("#d5dce8")),
+        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ("TOPPADDING", (0, 0), (-1, -1), 3), ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+    ]))
+    out.append(KeepTogether([t]))
+
+    # 有效賣壓日明細
+    out.append(Paragraph(T("QQQ 目前仍有效的賣壓日"), st["h2"]))
+    if pr["active"]:
+        head = [Paragraph(T(h, bold=True), st["cell"]) for h in ("日期", "跌幅", "成交量（百萬股）", "量比前一完整日", "已過交易日", "還剩幾日移出", "失效價（+5%）", "至今最高")]
+        rows = [head]
+        for a in pr["active"]:
+            rows.append([Paragraph(a["date"], st["cell"]), Paragraph(_change_cell(f"{a['chg_pct']:+.2f}%"), st["cell"]),
+                         Paragraph(f"{a['volume'] / 1e6:,.1f}", st["cell"]), Paragraph(_change_cell(f"{a['vol_vs_ref_pct']:+.1f}%"), st["cell"]),
+                         Paragraph(str(a["age"]), st["cell"]), Paragraph(str(a["drops_in"]), st["cell"]),
+                         Paragraph(f"{a['invalidation_level']:,.2f}", st["cell"]),
+                         Paragraph(f"{a['post_high']:,.2f}" + T(f"（差 {a['gap_to_invalidation_pct']:.1f}%）"), st["cell"])])
+        t = Table(rows, colWidths=[22 * mm, 16 * mm, 26 * mm, 26 * mm, 20 * mm, 24 * mm, 24 * mm, W - 158 * mm], repeatRows=1)
+        t.setStyle(_grid())
+        out.append(t)
+        out.append(Paragraph(T("「已過交易日」為 0 代表最新一個交易日；「還剩幾日移出」為再過幾個交易日就不再計入。"
+                               "「至今最高」是該賣壓日之後的盤中最高價，括號內為距離失效價還差多少。"), st["small"]))
+    else:
+        out.append(Paragraph(T("目前沒有仍有效的賣壓日。"), st["body"]))
+    ended = pr.get("ended") or []
+    if ended:
+        out.append(KeepTogether([Paragraph(T("近 15 個交易日內剛移出計數的賣壓日"), st["h2"])] + [
+            Paragraph(T(f"{e['date']}（跌 {abs(e['chg_pct']):.2f}%）：{e['ended_on']} {e['reason']}"), st["small"], bulletText="·")
+            for e in ended]))
+
+    # 近日計數變化
+    if pr.get("trail"):
+        head = [Paragraph(T(h, bold=True), st["cell"]) for h in ("日期", "QQQ 收盤", "d5", "d15", "d25", "風險等級")]
+        rows = [head]
+        for x in reversed(pr["trail"]):
+            c_ = risk_col.get(x["risk"], "#555555")
+            rows.append([Paragraph(x["date"], st["cell"]), Paragraph(f"{x['close']:,.2f}", st["cell"]), Paragraph(str(x["d5"]), st["cell"]),
+                         Paragraph(str(x["d15"]), st["cell"]), Paragraph(str(x["d25"]), st["cell"]),
+                         Paragraph(f'<font color="{c_}">{T(RISK_LABEL_ZH[x["risk"]])}</font>', st["cell"])])
+        t = Table(rows, colWidths=[28 * mm, 28 * mm, 18 * mm, 18 * mm, 18 * mm, W - 110 * mm], repeatRows=1)
+        t.setStyle(_grid())
+        out.append(KeepTogether([Paragraph(T("QQQ 近日計數變化"), st["h2"]), t]))
+
+    if chart:
+        img = Image(str(chart))
+        ratio = img.imageHeight / img.imageWidth
+        img.drawWidth = W
+        img.drawHeight = W * ratio
+        out.append(Spacer(1, 4))
+        out.append(KeepTogether([img]))
+
+    out.append(Spacer(1, 2))
+    out.append(Paragraph(T(
+        "說明：價格與成交量都用 ETF 自己的資料（QQQ 是 Nasdaq-100 的代理，不是指數本身；ETF 成交量在選擇權結算日可能失真，"
+        "計數也不等於官方指數的計數）。成交量比較對象是前一個「完整」交易日：感恩節次日、12/24、7/3 這類半日市當天與其次一日，"
+        "改與最近一個完整交易日比較。均線過濾採「收盤跌破 21EMA 或 50SMA 任一條」的字面意思；原方法文件對此的文字敘述前後矛盾，這是本程式的詮釋。"
+        "規則依 tradermonty/claude-trading-skills 的 ibd-distribution-day-monitor 方法文件（MIT 授權）重新實作；"
+        "刻意不輸出原方法的建議持股比例與停損。風險等級是啟發式的經驗規則，不是事件機率，也沒有經過本專案的回測。"), st["small"]))
+    return out
+
+
+RISK_LABEL_ZH = {"NORMAL": "正常", "CAUTION": "留意", "HIGH": "偏高", "SEVERE": "嚴重"}
 
 
 def _fmt_hist(v) -> str:

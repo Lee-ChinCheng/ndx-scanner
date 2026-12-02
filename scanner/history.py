@@ -13,14 +13,14 @@ HISTORY_FIELDS: List[str] = [
     "vvix", "skew", "pcr_equity", "pcr_equity_5d", "breadth_pct20ema", "breadth_pct50", "breadth_pct200",
     "advancers", "decliners", "new_52w_lows", "hy_oas", "y10", "real10", "bei10", "dxy", "gold", "brent", "ovx",
     "sox_ndx_ratio", "aaii_bull", "aaii_bear", "fng_score", "junk_spread", "stage", "n_pass",
-    "ftd_state", "ftd_day", "ftd_score",
+    "ftd_state", "ftd_day", "ftd_score", "dd_d25", "dd_risk",
 ]
 
 
 def upsert(row: Dict[str, Any]) -> pd.DataFrame:
     rec = {k: row.get(k) for k in HISTORY_FIELDS}
     if HISTORY_CSV.exists():
-        df = pd.read_csv(HISTORY_CSV, dtype={"date_tw": str, "session_date": str, "stage": str, "ftd_state": str})
+        df = pd.read_csv(HISTORY_CSV, dtype={"date_tw": str, "session_date": str, "stage": str, "ftd_state": str, "dd_risk": str})
         df = df.reindex(columns=HISTORY_FIELDS)
     else:
         df = pd.DataFrame(columns=HISTORY_FIELDS)
@@ -38,7 +38,7 @@ def recent(n: int = 15, upto: str = None) -> List[Dict[str, Any]]:
     gets the history as it stood on that day instead of rows written after it."""
     if not HISTORY_CSV.exists():
         return []
-    df = pd.read_csv(HISTORY_CSV, dtype={"date_tw": str, "session_date": str, "stage": str, "ftd_state": str})
+    df = pd.read_csv(HISTORY_CSV, dtype={"date_tw": str, "session_date": str, "stage": str, "ftd_state": str, "dd_risk": str})
     if upto:
         df = df[df["date_tw"] <= upto]
     df = df.tail(n)
